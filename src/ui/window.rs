@@ -15,12 +15,19 @@ use crate::ipc::{IpcMessage, IpcReply};
 use crate::pets::spritesheet::{AnimationState, SpriteSheet};
 use crate::pets::{PetEntry, PetRegistry};
 use crate::platform::x11;
-use crate::state::{default_state_subtitle, PetViewState, StateMachine};
+use crate::state::{
+    default_state_subtitle, ActivityKind, PetViewState, StateMachine, MAX_ACTIVITY_ENTRIES,
+};
+use crate::ui::activity::{ActivityAction, ActivityPopover, ActivitySnapshot};
 use crate::ui::canvas::{
     self, DockButton, FadeValue, HitTarget, RectF, RenderModel, SpriteRenderFrame, UiLayout,
 };
 use crate::ui::gaze::{GazeDirection, GazeTracker};
 use crate::ui::menu::{self, MenuAction, MenuSnapshot, PetMenuItem, QuickPopover};
+use crate::ui::quick_chat::{
+    DispatchBackend, PromptContext, PromptDispatcher, QuickChatAction, QuickChatPopover,
+    QuickChatSnapshot,
+};
 use crate::ui::wander::IdleWander;
 
 const DRAG_THRESHOLD_PX: f64 = 4.0;
@@ -31,6 +38,8 @@ const WANDER_MARGIN_PX: i32 = 16;
 
 const STATUS_IDLE_HIDE_DELAY: Duration = Duration::from_secs(8);
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(1500);
+const TRANSIENT_STATUS_DURATION: Duration = Duration::from_millis(3500);
+const QUICK_CHAT_AUTO_CLOSE_DELAY: Duration = Duration::from_millis(700);
 const CLICK_WAVE_DURATION: Duration = Duration::from_millis(1600);
 const CLICK_JUMP_DURATION: Duration = Duration::from_millis(1500);
 const SWITCH_GREET_DURATION: Duration = Duration::from_millis(1200);
@@ -69,6 +78,54 @@ struct PressGesture {
     target: Option<HitTarget>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PopoverKind {
+    QuickChat,
+    Activity,
+    Menu,
+}
+
+#[derive(Clone)]
+enum ActivePopover {
+    QuickChat(QuickChatPopover),
+    Activity(ActivityPopover),
+    Menu(QuickPopover),
+}
+
+impl ActivePopover {
+    fn kind(&self) -> PopoverKind {
+        match self {
+            Self::QuickChat(_) => PopoverKind::QuickChat,
+            Self::Activity(_) => PopoverKind::Activity,
+            Self::Menu(_) => PopoverKind::Menu,
+        }
+    }
+
+    fn dock_button(&self) -> DockButton {
+        match self {
+            Self::QuickChat(_) => DockButton::QuickPrompt,
+            Self::Activity(_) => DockButton::Activity,
+            Self::Menu(_) => DockButton::Menu,
+        }
+    }
+
+    fn reposition(&self, anchor: (i32, i32, i32, i32)) {
+        match self {
+            Self::QuickChat(pop) => pop.reposition(anchor),
+            Self::Activity(pop) => pop.reposition(anchor),
+            Self::Menu(pop) => pop.reposition(anchor),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::QuickChat(pop) => pop.close(),
+            Self::Activity(pop) => pop.close(),
+            Self::Menu(pop) => pop.close(),
+        }
+    }
+}
+
 struct CompanionRuntime {
     active_pet_id: String,
     pet_display_name: String,
@@ -91,6 +148,7 @@ struct CompanionRuntime {
     last_view: PetViewState,
     current_animation: AnimationState,
     frame: u32,
+    transient_status: Option<(String, String, Instant)>,
 
     click_reaction: Option<(AnimationState, Instant)>,
     next_click_is_jump: bool,
@@ -121,8 +179,10 @@ struct CompanionRuntime {
     applied_input_shape: Option<(u64, AnimationState, bool, bool)>,
 
     context_menu: Option<gtk::Menu>,
-    quick_popover: Option<QuickPopover>,
-    last_popover_closed_at: Option<Instant>,
+    active_popover: Option<ActivePopover>,
+    last_popover_closed: Option<(PopoverKind, Instant)>,
+    popover_auto_close_timer: Option<glib::SourceId>,
+    prompt_dispatcher: Rc<PromptDispatcher>,
 
     position_save_timer: Option<glib::SourceId>,
     pending_position_save: bool,
@@ -175,7 +235,7 @@ impl CompanionRuntime {
             && !self.wander.is_walking()
             && !self.is_dragging
             && self.context_menu.is_none()
-            && self.quick_popover.is_none()
+            && self.active_popover.is_none()
     }
 
     fn is_wander_eligible(&self, view: &PetViewState, now: Instant) -> bool {
@@ -186,7 +246,7 @@ impl CompanionRuntime {
             && !self.pointer_inside
             && !self.is_dragging
             && self.context_menu.is_none()
-            && self.quick_popover.is_none()
+            && self.active_popover.is_none()
     }
 
     fn desired_pill_visible(&self, view: &PetViewState, now: Instant) -> bool {
@@ -195,6 +255,10 @@ impl CompanionRuntime {
             || !view.is_idle
             || self.pill_hovered
             || self.status_idle_hide_at.is_some_and(|t| now < t)
+            || self
+                .transient_status
+                .as_ref()
+                .is_some_and(|(_, _, until)| now < *until)
     }
 
     fn desired_dock_visible(&self, now: Instant) -> bool {
@@ -202,7 +266,7 @@ impl CompanionRuntime {
             || self.pointer_inside
             || self.pressed_dock.is_some()
             || self.context_menu.is_some()
-            || self.quick_popover.is_some()
+            || self.active_popover.is_some()
             || self.dock_hide_at.is_some_and(|t| now < t)
     }
 
@@ -315,6 +379,7 @@ pub fn run_pet_window(
         last_view: initial_view,
         current_animation: opts.initial_state,
         frame: 0,
+        transient_status: None,
         click_reaction: None,
         next_click_is_jump: false,
         gaze_tracker: GazeTracker::new(),
@@ -337,8 +402,10 @@ pub fn run_pet_window(
         shape_epoch: 0,
         applied_input_shape: None,
         context_menu: None,
-        quick_popover: None,
-        last_popover_closed_at: None,
+        active_popover: None,
+        last_popover_closed: None,
+        popover_auto_close_timer: None,
+        prompt_dispatcher: Rc::new(PromptDispatcher::default_chain()),
         position_save_timer: None,
         pending_position_save: false,
         user_drag_moved: false,
@@ -407,14 +474,18 @@ pub fn run_pet_window(
                     frame: rt.frame,
                 }
             };
-            let title = view
-                .task_title
-                .as_deref()
-                .unwrap_or(rt.pet_display_name.as_str());
-            let subtitle = view
-                .subtitle
-                .as_deref()
-                .unwrap_or_else(|| default_state_subtitle(view.animation));
+            let (title, subtitle) =
+                match rt.transient_status.as_ref().filter(|(_, _, until)| now < *until) {
+                    Some((t, s, _)) => (t.as_str(), s.as_str()),
+                    None => (
+                        view.task_title
+                            .as_deref()
+                            .unwrap_or(rt.pet_display_name.as_str()),
+                        view.subtitle
+                            .as_deref()
+                            .unwrap_or_else(|| default_state_subtitle(view.animation)),
+                    ),
+                };
 
             canvas::render_companion(
                 cr,
@@ -431,6 +502,7 @@ pub fn run_pet_window(
                     pill_hovered: rt.pill_hovered,
                     hovered_dock: rt.hovered_dock,
                     pressed_dock: rt.pressed_dock,
+                    active_dock: rt.active_popover.as_ref().map(ActivePopover::dock_button),
                 },
             );
             glib::Propagation::Stop
@@ -508,7 +580,7 @@ pub fn run_pet_window(
         drawing_area.connect_button_press_event(move |_, event| {
             if event.button() == 3 {
                 gesture_press.set(None);
-                close_quick_popover(&runtime_press, &win_press, &area_press);
+                close_active_popover(&runtime_press, &win_press, &area_press);
                 let snapshot = build_menu_snapshot(&runtime_press.borrow());
                 let rt_action = Rc::clone(&runtime_press);
                 let win_action = win_press.clone();
@@ -659,7 +731,7 @@ pub fn run_pet_window(
             let (lx, ly) = event.position();
             let now = Instant::now();
             let mut should_focus_agy = false;
-            let mut should_toggle_popover = false;
+            let mut toggle_popover_kind: Option<PopoverKind> = None;
             let mut should_sync = false;
             let mut should_draw = false;
 
@@ -687,34 +759,21 @@ pub fn run_pet_window(
                             }
                         }
                         Some(HitTarget::Dock(DockButton::QuickPrompt)) => {
-                            should_focus_agy = true;
-                            if rt.last_view.is_idle && rt.click_reaction.is_none() {
-                                start_reaction(&mut rt, AnimationState::Waving, CLICK_WAVE_DURATION, now);
-                                should_sync = true;
-                            }
+                            toggle_popover_kind = Some(PopoverKind::QuickChat);
                         }
                         Some(HitTarget::Dock(DockButton::Activity)) => {
-                            if rt.last_view.active_sessions > 1 {
-                                rt.state_machine.cycle_focused_session();
-                            } else if rt.auto_hide_status_when_idle && rt.last_view.is_idle {
-                                if rt.status_idle_hide_at.is_some_and(|t| now < t) {
-                                    rt.status_idle_hide_at = None;
-                                } else {
-                                    rt.status_idle_hide_at = Some(now + STATUS_IDLE_HIDE_DELAY);
-                                }
-                            }
-                            should_sync = true;
+                            toggle_popover_kind = Some(PopoverKind::Activity);
                         }
                         Some(HitTarget::Dock(DockButton::Menu)) => {
-                            should_toggle_popover = true;
+                            toggle_popover_kind = Some(PopoverKind::Menu);
                         }
                         None => {}
                     }
                 }
             }
 
-            if should_toggle_popover {
-                toggle_quick_popover(&runtime_release, &win_release, &area_release);
+            if let Some(kind) = toggle_popover_kind {
+                toggle_popover(&runtime_release, &win_release, &area_release, kind);
             }
             if should_focus_agy {
                 let _ = x11::focus_antigravity_window();
@@ -761,24 +820,30 @@ pub fn run_pet_window(
         IpcServer::start_with_reply(opts.socket_path.clone(), move |msg| match msg {
             IpcMessage::HookEvent(ev) => {
                 let now = Instant::now();
-                let was_hidden = {
+                let (was_hidden, refresh_activity) = {
                     let mut rt = runtime_ipc.borrow_mut();
                     let hidden = rt.hidden;
                     if hidden {
                         rt.hidden = false;
                         rt.shape_epoch = rt.shape_epoch.wrapping_add(1);
                     }
+                    rt.transient_status = None;
                     rt.click_reaction = None;
                     rt.wander.pause_and_reset(now);
                     rt.gaze_tracker.reset();
                     rt.active_gaze = None;
                     rt.state_machine.apply_event(ev, now);
-                    hidden
+                    let refresh_activity =
+                        matches!(rt.active_popover, Some(ActivePopover::Activity(_)));
+                    (hidden, refresh_activity)
                 };
                 if was_hidden {
                     win_ipc.show_all();
                 }
                 sync_runtime(&runtime_ipc, &win_ipc, &area_ipc);
+                if refresh_activity {
+                    schedule_activity_refresh(&runtime_ipc, &win_ipc, &area_ipc);
+                }
                 None
             }
             IpcMessage::SelectPet { pet_id } => {
@@ -865,62 +930,141 @@ fn dock_anchor_rect_root(rt: &CompanionRuntime) -> (i32, i32, i32, i32) {
     )
 }
 
-fn toggle_quick_popover(
+fn build_activity_snapshot(rt: &CompanionRuntime, now: Instant) -> ActivitySnapshot {
+    ActivitySnapshot {
+        sessions: rt.state_machine.sessions_snapshot(),
+        entries: rt.state_machine.recent_activity(MAX_ACTIVITY_ENTRIES),
+        now,
+    }
+}
+
+fn build_prompt_context(rt: &CompanionRuntime) -> PromptContext {
+    PromptContext {
+        workspace_dir: rt.state_machine.active_workspace_path(),
+        conversation_id: rt.last_view.focused_session_id.clone(),
+        agy_cli_path: rt.config.resolved_agy_cli_path(),
+        bridge_socket: rt.config.resolved_prompt_bridge_socket(),
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let count = raw.chars().count();
+    if count <= max_chars {
+        raw.to_string()
+    } else {
+        let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn toggle_popover(
     runtime_rc: &Rc<RefCell<CompanionRuntime>>,
     window: &gtk::Window,
     drawing_area: &gtk::DrawingArea,
+    kind: PopoverKind,
 ) {
-    let (is_open, guarded) = {
+    let (open_kind, guarded) = {
         let rt = runtime_rc.borrow();
-        let guarded = rt
-            .last_popover_closed_at
-            .is_some_and(|t| t.elapsed() < POPOVER_REOPEN_GUARD);
-        (rt.quick_popover.is_some(), guarded)
+        let open_kind = rt.active_popover.as_ref().map(ActivePopover::kind);
+        let guarded = open_kind.is_none()
+            && rt
+                .last_popover_closed
+                .is_some_and(|(k, t)| k == kind && t.elapsed() < POPOVER_REOPEN_GUARD);
+        (open_kind, guarded)
     };
 
-    if is_open {
-        close_quick_popover(runtime_rc, window, drawing_area);
+    if open_kind == Some(kind) {
+        close_active_popover(runtime_rc, window, drawing_area);
         return;
     }
     if guarded {
         return;
     }
-
-    let (snapshot, anchor) = {
-        let rt = runtime_rc.borrow();
-        (build_menu_snapshot(&rt), dock_anchor_rect_root(&rt))
-    };
-
-    let rt_action = Rc::clone(runtime_rc);
-    let win_action = window.clone();
-    let area_action = drawing_area.clone();
+    if open_kind.is_some() {
+        close_active_popover(runtime_rc, window, drawing_area);
+    }
 
     let rt_close = Rc::clone(runtime_rc);
     let win_close = window.clone();
     let area_close = drawing_area.clone();
 
-    let popover = QuickPopover::open(
-        window,
-        &snapshot,
-        anchor,
-        move |action| apply_menu_action(&rt_action, &win_action, &area_action, action),
-        move || close_quick_popover(&rt_close, &win_close, &area_close),
-    );
+    let popover = match kind {
+        PopoverKind::QuickChat => {
+            let (snapshot, anchor) = {
+                let rt = runtime_rc.borrow();
+                let ctx = build_prompt_context(&rt);
+                let backend = rt.prompt_dispatcher.preferred_backend(&ctx);
+                let snapshot = QuickChatSnapshot {
+                    workspace_name: rt.state_machine.active_workspace_name(),
+                    backend,
+                };
+                (snapshot, dock_anchor_rect_root(&rt))
+            };
+            let rt_action = Rc::clone(runtime_rc);
+            let win_action = window.clone();
+            let area_action = drawing_area.clone();
+            ActivePopover::QuickChat(QuickChatPopover::open(
+                window,
+                &snapshot,
+                anchor,
+                move |action| handle_quick_chat_action(&rt_action, &win_action, &area_action, action),
+                move || close_popover_of_kind(&rt_close, &win_close, &area_close, PopoverKind::QuickChat),
+            ))
+        }
+        PopoverKind::Activity => {
+            let now = Instant::now();
+            let (snapshot, anchor) = {
+                let rt = runtime_rc.borrow();
+                (build_activity_snapshot(&rt, now), dock_anchor_rect_root(&rt))
+            };
+            let rt_action = Rc::clone(runtime_rc);
+            let win_action = window.clone();
+            let area_action = drawing_area.clone();
+            ActivePopover::Activity(ActivityPopover::open(
+                window,
+                &snapshot,
+                anchor,
+                move |action| handle_activity_action(&rt_action, &win_action, &area_action, action),
+                move || close_popover_of_kind(&rt_close, &win_close, &area_close, PopoverKind::Activity),
+            ))
+        }
+        PopoverKind::Menu => {
+            let (snapshot, anchor) = {
+                let rt = runtime_rc.borrow();
+                (build_menu_snapshot(&rt), dock_anchor_rect_root(&rt))
+            };
+            let rt_action = Rc::clone(runtime_rc);
+            let win_action = window.clone();
+            let area_action = drawing_area.clone();
+            ActivePopover::Menu(QuickPopover::open(
+                window,
+                &snapshot,
+                anchor,
+                move |action| apply_menu_action(&rt_action, &win_action, &area_action, action),
+                move || close_popover_of_kind(&rt_close, &win_close, &area_close, PopoverKind::Menu),
+            ))
+        }
+    };
 
-    runtime_rc.borrow_mut().quick_popover = Some(popover);
+    runtime_rc.borrow_mut().active_popover = Some(popover);
     sync_runtime(runtime_rc, window, drawing_area);
+    drawing_area.queue_draw();
 }
 
-fn close_quick_popover(
+fn close_active_popover(
     runtime_rc: &Rc<RefCell<CompanionRuntime>>,
     window: &gtk::Window,
     drawing_area: &gtk::DrawingArea,
 ) {
     let popped = {
         let mut rt = runtime_rc.borrow_mut();
-        let popped = rt.quick_popover.take();
-        if popped.is_some() {
-            rt.last_popover_closed_at = Some(Instant::now());
+        if let Some(timer) = rt.popover_auto_close_timer.take() {
+            timer.remove();
+        }
+        let popped = rt.active_popover.take();
+        if let Some(ref p) = popped {
+            rt.last_popover_closed = Some((p.kind(), Instant::now()));
         }
         popped
     };
@@ -928,10 +1072,38 @@ fn close_quick_popover(
     if let Some(pop) = popped {
         pop.close();
         sync_runtime(runtime_rc, window, drawing_area);
+        drawing_area.queue_draw();
     }
 }
 
-fn schedule_popover_refresh(
+fn close_popover_of_kind(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+    kind: PopoverKind,
+) {
+    let popped = {
+        let mut rt = runtime_rc.borrow_mut();
+        if rt.active_popover.as_ref().is_some_and(|p| p.kind() == kind) {
+            if let Some(timer) = rt.popover_auto_close_timer.take() {
+                timer.remove();
+            }
+            let popped = rt.active_popover.take();
+            rt.last_popover_closed = Some((kind, Instant::now()));
+            popped
+        } else {
+            None
+        }
+    };
+
+    if let Some(pop) = popped {
+        pop.close();
+        sync_runtime(runtime_rc, window, drawing_area);
+        drawing_area.queue_draw();
+    }
+}
+
+fn schedule_menu_refresh(
     runtime_rc: &Rc<RefCell<CompanionRuntime>>,
     window: &gtk::Window,
     drawing_area: &gtk::DrawingArea,
@@ -943,10 +1115,10 @@ fn schedule_popover_refresh(
     glib::idle_add_local_once(move || {
         let (popover_opt, snapshot, anchor) = {
             let rt = rt_idle.borrow();
-            let Some(pop) = rt.quick_popover.clone() else {
+            let Some(ActivePopover::Menu(pop)) = rt.active_popover.as_ref() else {
                 return;
             };
-            (Some(pop), build_menu_snapshot(&rt), dock_anchor_rect_root(&rt))
+            (Some(pop.clone()), build_menu_snapshot(&rt), dock_anchor_rect_root(&rt))
         };
 
         if let Some(pop) = popover_opt {
@@ -958,6 +1130,190 @@ fn schedule_popover_refresh(
             });
         }
     });
+}
+
+fn schedule_activity_refresh(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+) {
+    let rt_idle = Rc::clone(runtime_rc);
+    let win_idle = window.clone();
+    let area_idle = drawing_area.clone();
+
+    glib::idle_add_local_once(move || {
+        let now = Instant::now();
+        let (popover_opt, snapshot, anchor) = {
+            let rt = rt_idle.borrow();
+            let Some(ActivePopover::Activity(pop)) = rt.active_popover.as_ref() else {
+                return;
+            };
+            (
+                Some(pop.clone()),
+                build_activity_snapshot(&rt, now),
+                dock_anchor_rect_root(&rt),
+            )
+        };
+
+        if let Some(pop) = popover_opt {
+            let rt_action = Rc::clone(&rt_idle);
+            let win_action = win_idle.clone();
+            let area_action = area_idle.clone();
+            pop.refresh(&snapshot, anchor, move |action| {
+                handle_activity_action(&rt_action, &win_action, &area_action, action);
+            });
+        }
+    });
+}
+
+fn handle_quick_chat_action(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+    action: QuickChatAction,
+) {
+    match action {
+        QuickChatAction::FocusAntigravity => {
+            close_active_popover(runtime_rc, window, drawing_area);
+            let _ = x11::focus_antigravity_window();
+        }
+        QuickChatAction::Submit(raw_prompt) => {
+            let (ctx, dispatcher) = {
+                let rt = runtime_rc.borrow();
+                (build_prompt_context(&rt), Rc::clone(&rt.prompt_dispatcher))
+            };
+
+            let preferred = dispatcher.preferred_backend(&ctx);
+            if preferred == DispatchBackend::ClipboardFocus {
+                close_active_popover(runtime_rc, window, drawing_area);
+            }
+
+            let result = dispatcher.dispatch(&raw_prompt, &ctx);
+            let now = Instant::now();
+
+            match result {
+                Ok(outcome) => {
+                    let trimmed = raw_prompt.trim();
+                    let (open_quick_chat, should_schedule_close) = {
+                        let mut rt = runtime_rc.borrow_mut();
+                        rt.state_machine.record_local_activity(
+                            format!("Prompt: {}", truncate_chars(trimmed, 64)),
+                            ActivityKind::Prompt,
+                            now,
+                        );
+                        if rt.last_view.is_idle {
+                            start_reaction(
+                                &mut rt,
+                                AnimationState::Waving,
+                                SWITCH_GREET_DURATION,
+                                now,
+                            );
+                        }
+                        rt.transient_status = Some((
+                            "Quick Prompt".to_string(),
+                            outcome.message.clone(),
+                            now + TRANSIENT_STATUS_DURATION,
+                        ));
+                        let quick_chat = match rt.active_popover.as_ref() {
+                            Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
+                            _ => None,
+                        };
+                        let close_later = outcome.backend != DispatchBackend::ClipboardFocus
+                            && quick_chat.is_some();
+                        (quick_chat, close_later)
+                    };
+
+                    if outcome.backend == DispatchBackend::ClipboardFocus {
+                        close_active_popover(runtime_rc, window, drawing_area);
+                        sync_runtime(runtime_rc, window, drawing_area);
+                    } else {
+                        if let Some(pop) = open_quick_chat {
+                            pop.show_feedback(true, &outcome.message, true);
+                        }
+                        sync_runtime(runtime_rc, window, drawing_area);
+
+                        if should_schedule_close {
+                            let mut rt = runtime_rc.borrow_mut();
+                            if let Some(old) = rt.popover_auto_close_timer.take() {
+                                old.remove();
+                            }
+                            let rt_weak = Rc::downgrade(runtime_rc);
+                            let win_timer = window.clone();
+                            let area_timer = drawing_area.clone();
+                            let id = glib::timeout_add_local_once(
+                                QUICK_CHAT_AUTO_CLOSE_DELAY,
+                                move || {
+                                    let Some(runtime) = rt_weak.upgrade() else {
+                                        return;
+                                    };
+                                    runtime.borrow_mut().popover_auto_close_timer = None;
+                                    close_popover_of_kind(
+                                        &runtime,
+                                        &win_timer,
+                                        &area_timer,
+                                        PopoverKind::QuickChat,
+                                    );
+                                },
+                            );
+                            rt.popover_auto_close_timer = Some(id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let open_quick_chat = {
+                        let rt = runtime_rc.borrow();
+                        match rt.active_popover.as_ref() {
+                            Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(pop) = open_quick_chat {
+                        pop.show_feedback(false, &err, false);
+                    } else {
+                        runtime_rc.borrow_mut().transient_status = Some((
+                            "Quick Prompt".to_string(),
+                            err,
+                            now + TRANSIENT_STATUS_DURATION,
+                        ));
+                        sync_runtime(runtime_rc, window, drawing_area);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_activity_action(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+    action: ActivityAction,
+) {
+    match action {
+        ActivityAction::FocusSession(conv_id) => {
+            runtime_rc.borrow_mut().state_machine.focus_session(&conv_id);
+            sync_runtime(runtime_rc, window, drawing_area);
+            schedule_activity_refresh(runtime_rc, window, drawing_area);
+        }
+        ActivityAction::FocusAntigravity => {
+            close_active_popover(runtime_rc, window, drawing_area);
+            let _ = x11::focus_antigravity_window();
+        }
+        ActivityAction::OpenQuickPrompt => {
+            close_active_popover(runtime_rc, window, drawing_area);
+            runtime_rc.borrow_mut().last_popover_closed = None;
+            let rt_open = Rc::clone(runtime_rc);
+            let win_open = window.clone();
+            let area_open = drawing_area.clone();
+            glib::idle_add_local_once(move || {
+                toggle_popover(&rt_open, &win_open, &area_open, PopoverKind::QuickChat);
+            });
+        }
+        ActivityAction::ClearHistory => {
+            runtime_rc.borrow_mut().state_machine.clear_activity();
+            schedule_activity_refresh(runtime_rc, window, drawing_area);
+        }
+    }
 }
 
 fn apply_menu_action(
@@ -980,12 +1336,16 @@ fn apply_menu_action(
                 let mut rt = runtime_rc.borrow_mut();
                 rt.always_on_top = val;
                 rt.config.always_on_top = val;
-                (rt.config.clone(), rt.config_path.clone(), rt.quick_popover.is_some())
+                (
+                    rt.config.clone(),
+                    rt.config_path.clone(),
+                    matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
+                )
             };
             window.set_keep_above(val);
             persist_config(&cfg_save.0, cfg_save.1.as_deref());
             if cfg_save.2 {
-                schedule_popover_refresh(runtime_rc, window, drawing_area);
+                schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
         }
         MenuAction::SetAutoHideStatus(val) => {
@@ -999,13 +1359,13 @@ fn apply_menu_action(
                 (
                     rt.config.clone(),
                     rt.config_path.clone(),
-                    rt.quick_popover.is_some(),
+                    matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
                 )
             };
             persist_config(&cfg, path.as_deref());
             sync_runtime(runtime_rc, window, drawing_area);
             if has_popover {
-                schedule_popover_refresh(runtime_rc, window, drawing_area);
+                schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
         }
         MenuAction::SetAutoHideDock(val) => {
@@ -1019,13 +1379,13 @@ fn apply_menu_action(
                 (
                     rt.config.clone(),
                     rt.config_path.clone(),
-                    rt.quick_popover.is_some(),
+                    matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
                 )
             };
             persist_config(&cfg, path.as_deref());
             sync_runtime(runtime_rc, window, drawing_area);
             if has_popover {
-                schedule_popover_refresh(runtime_rc, window, drawing_area);
+                schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
         }
         MenuAction::SetCursorGaze(val) => {
@@ -1040,14 +1400,14 @@ fn apply_menu_action(
                 (
                     rt.config.clone(),
                     rt.config_path.clone(),
-                    rt.quick_popover.is_some(),
+                    matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
                 )
             };
             persist_config(&cfg, path.as_deref());
             sync_runtime(runtime_rc, window, drawing_area);
             drawing_area.queue_draw();
             if has_popover {
-                schedule_popover_refresh(runtime_rc, window, drawing_area);
+                schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
         }
         MenuAction::SetIdleWander(val) => {
@@ -1061,13 +1421,13 @@ fn apply_menu_action(
                 (
                     rt.config.clone(),
                     rt.config_path.clone(),
-                    rt.quick_popover.is_some(),
+                    matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
                 )
             };
             persist_config(&cfg, path.as_deref());
             sync_runtime(runtime_rc, window, drawing_area);
             if has_popover {
-                schedule_popover_refresh(runtime_rc, window, drawing_area);
+                schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
         }
         MenuAction::SetPixelArt(val) => {
@@ -1078,13 +1438,13 @@ fn apply_menu_action(
                 (
                     rt.config.clone(),
                     rt.config_path.clone(),
-                    rt.quick_popover.is_some(),
+                    matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
                 )
             };
             persist_config(&cfg, path.as_deref());
             drawing_area.queue_draw();
             if has_popover {
-                schedule_popover_refresh(runtime_rc, window, drawing_area);
+                schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
         }
         MenuAction::ReloadPets => {
@@ -1159,7 +1519,7 @@ fn switch_pet_live(
 
         (
             was_hidden,
-            rt.quick_popover.is_some(),
+            matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
             rt.config.clone(),
             rt.config_path.clone(),
         )
@@ -1174,7 +1534,7 @@ fn switch_pet_live(
     drawing_area.queue_draw();
 
     if has_popover {
-        schedule_popover_refresh(runtime_rc, window, drawing_area);
+        schedule_menu_refresh(runtime_rc, window, drawing_area);
     }
 
     Ok(format!(
@@ -1226,7 +1586,10 @@ fn reload_pets_live(
         } else {
             None
         };
-        (rt.quick_popover.is_some(), cfg_save)
+        (
+            matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
+            cfg_save,
+        )
     };
 
     window.set_title(&format!("agy-pets — {}", target.manifest.display_name));
@@ -1237,7 +1600,7 @@ fn reload_pets_live(
     drawing_area.queue_draw();
 
     if has_popover {
-        schedule_popover_refresh(runtime_rc, window, drawing_area);
+        schedule_menu_refresh(runtime_rc, window, drawing_area);
     }
 
     Ok(format!(
@@ -1292,7 +1655,7 @@ fn set_scale_live(
         (
             nx,
             ny,
-            rt.quick_popover.is_some(),
+            matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
             rt.config.clone(),
             rt.config_path.clone(),
         )
@@ -1308,7 +1671,7 @@ fn set_scale_live(
     drawing_area.queue_draw();
 
     if has_popover {
-        schedule_popover_refresh(runtime_rc, window, drawing_area);
+        schedule_menu_refresh(runtime_rc, window, drawing_area);
     }
 }
 
@@ -1317,7 +1680,7 @@ fn hide_companion(
     window: &gtk::Window,
     drawing_area: &gtk::DrawingArea,
 ) {
-    close_quick_popover(runtime_rc, window, drawing_area);
+    close_active_popover(runtime_rc, window, drawing_area);
     let menu = {
         let mut rt = runtime_rc.borrow_mut();
         rt.hidden = true;
@@ -1404,7 +1767,7 @@ fn flush_position_save(
         });
 
         let anchor = rt
-            .quick_popover
+            .active_popover
             .as_ref()
             .map(|pop| (pop.clone(), dock_anchor_rect_root(&rt)));
 
@@ -1427,7 +1790,10 @@ fn flush_position_save(
 fn quit_companion(runtime_rc: &Rc<RefCell<CompanionRuntime>>) {
     let (popover, menu) = {
         let mut rt = runtime_rc.borrow_mut();
-        (rt.quick_popover.take(), rt.context_menu.take())
+        if let Some(timer) = rt.popover_auto_close_timer.take() {
+            timer.remove();
+        }
+        (rt.active_popover.take(), rt.context_menu.take())
     };
     if let Some(pop) = popover {
         pop.close();
@@ -1542,6 +1908,14 @@ fn sync_runtime(
         if rt.dock_hide_at.is_some_and(|t| now >= t) {
             rt.dock_hide_at = None;
         }
+        if rt
+            .transient_status
+            .as_ref()
+            .is_some_and(|(_, _, until)| now >= *until)
+        {
+            rt.transient_status = None;
+            need_redraw = true;
+        }
 
         let view = rt.state_machine.view_state();
         let was_idle = rt.last_view.is_idle;
@@ -1575,6 +1949,9 @@ fn sync_runtime(
                 id.remove();
             }
             if let Some(id) = rt.overlay_hide_timer.take() {
+                id.remove();
+            }
+            if let Some(id) = rt.popover_auto_close_timer.take() {
                 id.remove();
             }
         } else {
@@ -1689,11 +2066,12 @@ fn sync_runtime(
                 rt.reaction_timer = Some(id);
             }
 
-            // Schedule overlay auto-hide timer (earliest of status hide or dock hide).
+            // Schedule overlay auto-hide timer (earliest of status hide, dock hide, or transient feedback).
             if let Some(old_timer) = rt.overlay_hide_timer.take() {
                 old_timer.remove();
             }
-            let next_hide = [rt.status_idle_hide_at, rt.dock_hide_at]
+            let transient_until = rt.transient_status.as_ref().map(|(_, _, until)| *until);
+            let next_hide = [rt.status_idle_hide_at, rt.dock_hide_at, transient_until]
                 .into_iter()
                 .flatten()
                 .filter(|&t| t > now)
@@ -1729,12 +2107,16 @@ fn sync_runtime(
                 let Some(runtime) = rt_weak.upgrade() else {
                     return;
                 };
-                {
+                let refresh_activity = {
                     let mut guard = runtime.borrow_mut();
                     guard.state_timer = None;
-                    guard.state_machine.tick(Instant::now());
-                }
+                    let changed = guard.state_machine.tick(Instant::now());
+                    changed && matches!(guard.active_popover, Some(ActivePopover::Activity(_)))
+                };
                 sync_runtime(&runtime, &win_timer, &area_timer);
+                if refresh_activity {
+                    schedule_activity_refresh(&runtime, &win_timer, &area_timer);
+                }
             });
             rt.state_timer = Some(id);
         }

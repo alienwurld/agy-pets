@@ -17,6 +17,25 @@ Hooks invoke the lightweight `agy-pets-emit` binary (zero GTK linkage, `<2 ms` o
 
 ## Installation
 
+### One-Command Install (Recommended)
+
+From the repository root:
+
+```bash
+./scripts/install.sh
+```
+
+This builds release binaries, atomically installs `agy-pets` and `agy-pets-emit` into `~/.local/bin/`, and links `plugin/` into `~/.gemini/config/plugins/agy-pets`.
+
+Useful installer flags:
+- `./scripts/install.sh --copy-plugin` — copy `plugin/` instead of symlinking.
+- `./scripts/install.sh --bin-dir <PATH> --plugin-dir <PATH>` — override destination directories.
+- `./scripts/install.sh --uninstall` — stop any running daemon and remove installed binaries and the plugin link (preserves `~/.config/agy-pets/config.toml` and `~/.codex/pets/`).
+
+You can also disable or toggle the plugin live without uninstalling via **Antigravity → Customizations → Plugins → Antigravity Pets**.
+
+### Manual Install
+
 1. Build and install both binaries so they are available in `PATH` or `~/.local/bin/`:
    ```bash
    cargo build --release

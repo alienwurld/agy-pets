@@ -284,6 +284,7 @@ pub struct RenderModel<'a> {
     pub pill_hovered: bool,
     pub hovered_dock: Option<DockButton>,
     pub pressed_dock: Option<DockButton>,
+    pub active_dock: Option<DockButton>,
 }
 
 /// Paint the complete ARGB32 desktop companion: top status pill, sprite, and bottom floating dock.
@@ -454,20 +455,30 @@ fn draw_floating_dock(cr: &Context, model: &RenderModel<'_>) {
     cr.set_source_rgba(16.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.90 * alpha);
     let _ = cr.fill();
 
-    // Segment hover / press highlight clipped to capsule shape.
-    if let Some(active_btn) = model.pressed_dock.or(model.hovered_dock) {
+    // Active popover highlight + hover / press highlight clipped to capsule shape.
+    if model.active_dock.is_some() || model.pressed_dock.is_some() || model.hovered_dock.is_some() {
         let _ = cr.save();
         rounded_rect_path(cr, dock.x, dock.y, dock.w, dock.h, radius);
         cr.clip();
-        let seg = model.layout.dock_button_rect(active_btn);
-        let highlight_a = if model.pressed_dock == Some(active_btn) {
-            0.20
-        } else {
-            0.11
-        } * alpha;
-        cr.rectangle(seg.x, seg.y, seg.w, seg.h);
-        cr.set_source_rgba(1.0, 1.0, 1.0, highlight_a);
-        let _ = cr.fill();
+
+        if let Some(open_btn) = model.active_dock {
+            let seg = model.layout.dock_button_rect(open_btn);
+            cr.rectangle(seg.x, seg.y, seg.w, seg.h);
+            cr.set_source_rgba(102.0 / 255.0, 168.0 / 255.0, 1.0, 0.22 * alpha);
+            let _ = cr.fill();
+        }
+
+        if let Some(active_btn) = model.pressed_dock.or(model.hovered_dock) {
+            let seg = model.layout.dock_button_rect(active_btn);
+            let highlight_a = if model.pressed_dock == Some(active_btn) {
+                0.20
+            } else {
+                0.11
+            } * alpha;
+            cr.rectangle(seg.x, seg.y, seg.w, seg.h);
+            cr.set_source_rgba(1.0, 1.0, 1.0, highlight_a);
+            let _ = cr.fill();
+        }
         let _ = cr.restore();
     }
 
@@ -493,10 +504,15 @@ fn draw_floating_dock(cr: &Context, model: &RenderModel<'_>) {
         let rect = model.layout.dock_button_rect(btn);
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
-        let active = model.hovered_dock == Some(btn) || model.pressed_dock == Some(btn);
+        let is_open = model.active_dock == Some(btn);
+        let active = is_open || model.hovered_dock == Some(btn) || model.pressed_dock == Some(btn);
         let icon_alpha = (if active { 1.0 } else { 0.88 }) * alpha;
 
-        cr.set_source_rgba(240.0 / 255.0, 243.0 / 255.0, 248.0 / 255.0, icon_alpha);
+        if is_open {
+            cr.set_source_rgba(168.0 / 255.0, 212.0 / 255.0, 1.0, icon_alpha);
+        } else {
+            cr.set_source_rgba(240.0 / 255.0, 243.0 / 255.0, 248.0 / 255.0, icon_alpha);
+        }
         cr.set_line_width(1.7);
         cr.set_line_cap(LineCap::Round);
         cr.set_line_join(LineJoin::Round);
@@ -756,6 +772,7 @@ mod tests {
                     pill_hovered: true,
                     hovered_dock: Some(DockButton::Activity),
                     pressed_dock: None,
+                    active_dock: Some(DockButton::QuickPrompt),
                 },
             );
         }
@@ -785,6 +802,7 @@ mod tests {
                     pill_hovered: false,
                     hovered_dock: None,
                     pressed_dock: None,
+                    active_dock: None,
                 },
             );
         }

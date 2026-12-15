@@ -18,6 +18,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const MAX_STDIN_BYTES: u64 = 4 * 1024 * 1024;
 const AUTOSTART_DEBOUNCE: Duration = Duration::from_secs(3);
 const MAX_TEXT_CHARS: usize = 200;
+const MAX_PATH_CHARS: usize = 512;
 
 const TOOL_TARGET_KEYS: &[&str] = &[
     "Path",
@@ -112,6 +113,20 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         .and_then(|s| compact_text(s, MAX_TEXT_CHARS))
         .unwrap_or_else(|| "default".to_string());
 
+    let workspace_path = raw
+        .workspace_paths
+        .as_deref()
+        .and_then(|paths| {
+            paths
+                .iter()
+                .find_map(|p| sanitize_path_text(p, MAX_PATH_CHARS))
+        })
+        .or_else(|| {
+            raw.cwd
+                .as_deref()
+                .and_then(|p| sanitize_path_text(p, MAX_PATH_CHARS))
+        });
+
     let workspace_name = raw
         .workspace_paths
         .as_deref()
@@ -160,6 +175,7 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         kind,
         conversation_id,
         workspace_name,
+        workspace_path,
         last_user_input,
         tool_name,
         tool_target,
@@ -226,6 +242,15 @@ fn extract_tool_target(args: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+fn sanitize_path_text(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    Some(truncated)
 }
 
 fn compact_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -355,7 +380,24 @@ mod tests {
         assert_eq!(ev.kind, HookEventKind::SessionStart);
         assert_eq!(ev.conversation_id, "conv-1");
         assert_eq!(ev.workspace_name.as_deref(), Some("agy-pets"));
+        assert_eq!(
+            ev.workspace_path.as_deref(),
+            Some("/home/user/projects/agy-pets")
+        );
         assert!(ev.should_auto_start());
+
+        // Paths with internal spaces must be preserved intact in workspace_path.
+        let spaced_path_payload = r#"{
+            "conversationId": "conv-spaces",
+            "cwd": "  /home/user/My Projects/agy pets  ",
+            "hookEventName": "SessionStart"
+        }"#;
+        let spaced_ev = parse_hook_payload(spaced_path_payload).unwrap();
+        assert_eq!(spaced_ev.workspace_name.as_deref(), Some("agy pets"));
+        assert_eq!(
+            spaced_ev.workspace_path.as_deref(),
+            Some("/home/user/My Projects/agy pets")
+        );
 
         let pre_inv = r#"{
             "conversationId": "conv-1",

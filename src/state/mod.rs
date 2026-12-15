@@ -1,7 +1,8 @@
 pub use agy_pets::state::events::{HookEvent, HookEventKind};
 pub use agy_pets::state::tool_labels;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::pets::spritesheet::AnimationState;
@@ -13,8 +14,45 @@ pub const STOP_SUCCESS_DURATION: Duration = Duration::from_millis(2500);
 pub const STOP_ERROR_DURATION: Duration = Duration::from_millis(3000);
 pub const STOP_CANCELED_DURATION: Duration = Duration::from_millis(2000);
 pub const STALE_SESSION_TIMEOUT: Duration = Duration::from_secs(300);
+pub const MAX_ACTIVITY_ENTRIES: usize = 30;
 
 const DEFAULT_CONVERSATION_ID: &str = "default";
+
+/// Semantic category for entries displayed in the `╻┃╻` activity feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKind {
+    SessionStart,
+    Thinking,
+    Tool,
+    Error,
+    Completed,
+    Stopped,
+    Prompt,
+}
+
+/// Single recent activity item recorded by the state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub conversation_id: String,
+    pub project_name: Option<String>,
+    pub summary: String,
+    pub kind: ActivityKind,
+    pub timestamp: Instant,
+}
+
+/// Public snapshot of a tracked Antigravity session for UI popovers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub conversation_id: String,
+    pub task_title: Option<String>,
+    pub project_name: Option<String>,
+    pub workspace_path: Option<String>,
+    pub subtitle: String,
+    pub active: bool,
+    pub focused: bool,
+    pub animation: AnimationState,
+    pub last_updated: Instant,
+}
 
 /// Snapshot of what the desktop companion should currently render and display.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +71,7 @@ struct SessionState {
     animation: AnimationState,
     revert_at: Option<(Instant, AnimationState)>,
     project_name: Option<String>,
+    workspace_path: Option<String>,
     task_title: Option<String>,
     subtitle: String,
     last_updated: Instant,
@@ -44,6 +83,7 @@ pub struct StateMachine {
     sessions: HashMap<String, SessionState>,
     focused_session_id: Option<String>,
     default_animation: AnimationState,
+    activity_log: VecDeque<ActivityEntry>,
 }
 
 impl StateMachine {
@@ -52,6 +92,7 @@ impl StateMachine {
             sessions: HashMap::new(),
             focused_session_id: None,
             default_animation: initial_animation,
+            activity_log: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES),
         }
     }
 
@@ -60,124 +101,163 @@ impl StateMachine {
         let conv_id = normalize_single_line(&event.conversation_id)
             .unwrap_or_else(|| DEFAULT_CONVERSATION_ID.to_string());
 
-        let session = self
-            .sessions
-            .entry(conv_id.clone())
-            .or_insert_with(|| SessionState {
-                active: false,
-                animation: AnimationState::Idle,
-                revert_at: None,
-                project_name: None,
-                task_title: None,
-                subtitle: "Idle".to_string(),
-                last_updated: now,
-            });
-
-        session.last_updated = now;
-
-        if let Some(workspace) = event.workspace_name.as_deref().and_then(normalize_single_line) {
-            session.project_name = Some(workspace);
-        }
-
-        if let Some(user_input) = event
+        let event_workspace_path = event
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+            .map(ToString::to_string);
+        let event_user_input = event
             .last_user_input
             .as_deref()
-            .and_then(normalize_single_line)
-        {
-            session.task_title = Some(user_input);
-        }
+            .and_then(normalize_single_line);
 
-        match event.kind {
-            HookEventKind::SessionStart => {
-                session.active = false;
-                session.animation = AnimationState::Waving;
-                session.revert_at = Some((now + WAVING_DURATION, AnimationState::Idle));
-                session.subtitle = match &session.project_name {
-                    Some(project) => format!("Ready in {project}"),
-                    None => "Ready".to_string(),
-                };
-            }
-            HookEventKind::PreInvocation => {
-                session.active = true;
-                session.animation = AnimationState::Running;
-                session.revert_at = None;
-                session.subtitle = "Thinking...".to_string();
-            }
-            HookEventKind::PreToolUse => {
-                session.active = true;
-                session.revert_at = None;
-                let tool_name = event.tool_name.as_deref().unwrap_or("");
-                session.animation = if is_review_tool(tool_name) {
-                    AnimationState::Review
-                } else {
-                    AnimationState::Running
-                };
-                session.subtitle = format_tool_subtitle(
-                    tool_name,
-                    event.tool_target.as_deref(),
-                    ToolPhase::Pre,
-                );
-            }
-            HookEventKind::PostToolUse => {
-                session.active = true;
-                let has_error = event
-                    .error
-                    .as_deref()
-                    .is_some_and(|err| !err.trim().is_empty());
+        let (project_name, entry_kind, entry_summary) = {
+            let session = self
+                .sessions
+                .entry(conv_id.clone())
+                .or_insert_with(|| SessionState {
+                    active: false,
+                    animation: AnimationState::Idle,
+                    revert_at: None,
+                    project_name: None,
+                    workspace_path: None,
+                    task_title: None,
+                    subtitle: "Idle".to_string(),
+                    last_updated: now,
+                });
 
-                if has_error {
-                    session.animation = AnimationState::Failed;
-                    session.revert_at =
-                        Some((now + POST_TOOL_ERROR_DURATION, AnimationState::Running));
-                    session.subtitle = format_tool_error_subtitle(event.tool_name.as_deref());
-                } else {
+            session.last_updated = now;
+
+            if let Some(workspace) = event.workspace_name.as_deref().and_then(normalize_single_line)
+            {
+                session.project_name = Some(workspace);
+            }
+
+            if let Some(ws_path) = event_workspace_path {
+                session.workspace_path = Some(ws_path);
+            }
+
+            if let Some(user_input) = event_user_input.as_ref() {
+                session.task_title = Some(user_input.clone());
+            }
+
+            let (entry_kind, entry_summary) = match event.kind {
+                HookEventKind::SessionStart => {
+                    session.active = false;
+                    session.animation = AnimationState::Waving;
+                    session.revert_at = Some((now + WAVING_DURATION, AnimationState::Idle));
+                    session.subtitle = match &session.project_name {
+                        Some(project) => format!("Ready in {project}"),
+                        None => "Ready".to_string(),
+                    };
+                    (ActivityKind::SessionStart, session.subtitle.clone())
+                }
+                HookEventKind::PreInvocation => {
+                    session.active = true;
+                    session.animation = AnimationState::Running;
                     session.revert_at = None;
-                    if let Some(tool_name) = event.tool_name.as_deref() {
-                        session.animation = if is_review_tool(tool_name) {
-                            AnimationState::Review
-                        } else {
-                            AnimationState::Running
-                        };
-                        session.subtitle = format_tool_subtitle(
-                            tool_name,
-                            event.tool_target.as_deref(),
-                            ToolPhase::Post,
-                        );
+                    session.subtitle = "Thinking...".to_string();
+                    let summary = match &event_user_input {
+                        Some(title) => format!("Prompt: {title}"),
+                        None => "Thinking...".to_string(),
+                    };
+                    (ActivityKind::Thinking, summary)
+                }
+                HookEventKind::PreToolUse => {
+                    session.active = true;
+                    session.revert_at = None;
+                    let tool_name = event.tool_name.as_deref().unwrap_or("");
+                    session.animation = if is_review_tool(tool_name) {
+                        AnimationState::Review
                     } else {
-                        session.animation = AnimationState::Running;
+                        AnimationState::Running
+                    };
+                    session.subtitle = format_tool_subtitle(
+                        tool_name,
+                        event.tool_target.as_deref(),
+                        ToolPhase::Pre,
+                    );
+                    (ActivityKind::Tool, session.subtitle.clone())
+                }
+                HookEventKind::PostToolUse => {
+                    session.active = true;
+                    let has_error = event
+                        .error
+                        .as_deref()
+                        .is_some_and(|err| !err.trim().is_empty());
+
+                    if has_error {
+                        session.animation = AnimationState::Failed;
+                        session.revert_at =
+                            Some((now + POST_TOOL_ERROR_DURATION, AnimationState::Running));
+                        session.subtitle = format_tool_error_subtitle(event.tool_name.as_deref());
+                        (ActivityKind::Error, session.subtitle.clone())
+                    } else {
+                        session.revert_at = None;
+                        if let Some(tool_name) = event.tool_name.as_deref() {
+                            session.animation = if is_review_tool(tool_name) {
+                                AnimationState::Review
+                            } else {
+                                AnimationState::Running
+                            };
+                            session.subtitle = format_tool_subtitle(
+                                tool_name,
+                                event.tool_target.as_deref(),
+                                ToolPhase::Post,
+                            );
+                        } else {
+                            session.animation = AnimationState::Running;
+                        }
+                        (ActivityKind::Tool, session.subtitle.clone())
                     }
                 }
-            }
-            HookEventKind::Stop => {
-                session.active = false;
-                let reason = event
-                    .termination_reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                let has_error = event
-                    .error
-                    .as_deref()
-                    .is_some_and(|err| !err.trim().is_empty())
-                    || reason == "ERROR"
-                    || reason == "MAX_TOKEN_BUDGET_EXCEEDED";
+                HookEventKind::Stop => {
+                    session.active = false;
+                    let reason = event
+                        .termination_reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase();
+                    let has_error = event
+                        .error
+                        .as_deref()
+                        .is_some_and(|err| !err.trim().is_empty())
+                        || reason == "ERROR"
+                        || reason == "MAX_TOKEN_BUDGET_EXCEEDED";
 
-                if has_error {
-                    session.animation = AnimationState::Failed;
-                    session.revert_at = Some((now + STOP_ERROR_DURATION, AnimationState::Idle));
-                    session.subtitle = "Error".to_string();
-                } else if reason == "USER_CANCELED" {
-                    session.animation = AnimationState::Waiting;
-                    session.revert_at = Some((now + STOP_CANCELED_DURATION, AnimationState::Idle));
-                    session.subtitle = "Stopped".to_string();
-                } else {
-                    session.animation = AnimationState::Jumping;
-                    session.revert_at = Some((now + STOP_SUCCESS_DURATION, AnimationState::Idle));
-                    session.subtitle = "Completed".to_string();
+                    if has_error {
+                        session.animation = AnimationState::Failed;
+                        session.revert_at = Some((now + STOP_ERROR_DURATION, AnimationState::Idle));
+                        session.subtitle = "Error".to_string();
+                        (ActivityKind::Error, session.subtitle.clone())
+                    } else if reason == "USER_CANCELED" {
+                        session.animation = AnimationState::Waiting;
+                        session.revert_at =
+                            Some((now + STOP_CANCELED_DURATION, AnimationState::Idle));
+                        session.subtitle = "Stopped".to_string();
+                        (ActivityKind::Stopped, session.subtitle.clone())
+                    } else {
+                        session.animation = AnimationState::Jumping;
+                        session.revert_at =
+                            Some((now + STOP_SUCCESS_DURATION, AnimationState::Idle));
+                        session.subtitle = "Completed".to_string();
+                        (ActivityKind::Completed, session.subtitle.clone())
+                    }
                 }
-            }
-        }
+            };
+
+            (session.project_name.clone(), entry_kind, entry_summary)
+        };
+
+        self.push_activity(ActivityEntry {
+            conversation_id: conv_id.clone(),
+            project_name,
+            summary: entry_summary,
+            kind: entry_kind,
+            timestamp: now,
+        });
 
         self.focused_session_id = Some(conv_id);
         self.view_state()
@@ -310,6 +390,118 @@ impl StateMachine {
         self.focused_session_id = Some(next.clone());
         Some(next)
     }
+
+    /// Snapshot all tracked sessions sorted by active first, newest update, then ID.
+    pub fn sessions_snapshot(&self) -> Vec<SessionSummary> {
+        let mut items: Vec<SessionSummary> = self
+            .sessions
+            .iter()
+            .map(|(id, s)| SessionSummary {
+                conversation_id: id.clone(),
+                task_title: s.task_title.clone(),
+                project_name: s.project_name.clone(),
+                workspace_path: s.workspace_path.clone(),
+                subtitle: s.subtitle.clone(),
+                active: s.active,
+                focused: self.focused_session_id.as_deref() == Some(id.as_str()),
+                animation: s.animation,
+                last_updated: s.last_updated,
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.last_updated.cmp(&a.last_updated))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+        items
+    }
+
+    /// Return up to `limit` most recent activity entries (newest first).
+    pub fn recent_activity(&self, limit: usize) -> Vec<ActivityEntry> {
+        self.activity_log.iter().take(limit).cloned().collect()
+    }
+
+    /// Focus a tracked session by conversation ID, returning `true` if found.
+    pub fn focus_session(&mut self, conversation_id: &str) -> bool {
+        if self.sessions.contains_key(conversation_id) {
+            self.focused_session_id = Some(conversation_id.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return the workspace directory path of the focused (or most recently updated) session.
+    pub fn active_workspace_path(&self) -> Option<PathBuf> {
+        let focused_path = self
+            .focused_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .and_then(|s| s.workspace_path.as_deref())
+            .map(PathBuf::from);
+        if focused_path.is_some() {
+            return focused_path;
+        }
+
+        self.sessions
+            .iter()
+            .filter(|(_, s)| s.workspace_path.is_some())
+            .max_by(|(id_a, a), (id_b, b)| {
+                a.last_updated
+                    .cmp(&b.last_updated)
+                    .then_with(|| id_a.cmp(id_b))
+            })
+            .and_then(|(_, s)| s.workspace_path.as_deref())
+            .map(PathBuf::from)
+    }
+
+    /// Return the workspace project name of the focused (or most recently updated) session.
+    pub fn active_workspace_name(&self) -> Option<String> {
+        let focused_name = self
+            .focused_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .and_then(|s| s.project_name.clone());
+        if focused_name.is_some() {
+            return focused_name;
+        }
+
+        self.sessions
+            .iter()
+            .filter(|(_, s)| s.project_name.is_some())
+            .max_by(|(id_a, a), (id_b, b)| {
+                a.last_updated
+                    .cmp(&b.last_updated)
+                    .then_with(|| id_a.cmp(id_b))
+            })
+            .and_then(|(_, s)| s.project_name.clone())
+    }
+
+    /// Record a local companion activity item (such as dispatching a quick prompt).
+    pub fn record_local_activity(&mut self, summary: String, kind: ActivityKind, now: Instant) {
+        let project_name = self.active_workspace_name();
+        self.push_activity(ActivityEntry {
+            conversation_id: "quick-chat".to_string(),
+            project_name,
+            summary,
+            kind,
+            timestamp: now,
+        });
+    }
+
+    /// Clear all recorded recent activity entries.
+    pub fn clear_activity(&mut self) {
+        self.activity_log.clear();
+    }
+
+    fn push_activity(&mut self, entry: ActivityEntry) {
+        self.activity_log.push_front(entry);
+        while self.activity_log.len() > MAX_ACTIVITY_ENTRIES {
+            self.activity_log.pop_back();
+        }
+    }
 }
 
 /// Default subtitle for an initial CLI `--state` before any Antigravity hook arrives.
@@ -344,6 +536,7 @@ mod tests {
             kind,
             conversation_id: conv.to_string(),
             workspace_name: None,
+            workspace_path: None,
             last_user_input: None,
             tool_name: None,
             tool_target: None,
@@ -536,5 +729,88 @@ mod tests {
         assert_eq!(v.subtitle.as_deref(), Some("Idle"));
         assert!(v.is_idle);
         assert_eq!(sm.next_deadline(), None);
+    }
+
+    #[test]
+    fn activity_feed_records_newest_first_caps_at_max_and_snapshots_sessions() {
+        let t0 = Instant::now();
+        let mut sm = StateMachine::new(AnimationState::Idle);
+
+        let mut start = event(HookEventKind::SessionStart, "alpha");
+        start.workspace_name = Some("agy-pets".to_string());
+        start.workspace_path = Some("/home/user/projects/agy-pets".to_string());
+        sm.apply_event(start, t0);
+
+        let t1 = t0 + Duration::from_secs(1);
+        let mut pre = event(HookEventKind::PreInvocation, "alpha");
+        pre.last_user_input = Some("Ship milestone 5".to_string());
+        sm.apply_event(pre, t1);
+
+        let t2 = t0 + Duration::from_secs(2);
+        let mut beta_start = event(HookEventKind::SessionStart, "beta");
+        beta_start.workspace_name = Some("other-repo".to_string());
+        beta_start.workspace_path = Some("/home/user/projects/other-repo".to_string());
+        sm.apply_event(beta_start, t2);
+
+        let t3 = t0 + Duration::from_secs(3);
+        let mut beta_stop = event(HookEventKind::Stop, "beta");
+        beta_stop.termination_reason = Some("NO_TOOL_CALL".to_string());
+        sm.apply_event(beta_stop, t3);
+
+        // Snapshot sorts active sessions first ("alpha" is active, "beta" is idle).
+        let sessions = sm.sessions_snapshot();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].conversation_id, "alpha");
+        assert!(sessions[0].active);
+        assert!(!sessions[0].focused);
+        assert_eq!(sessions[1].conversation_id, "beta");
+        assert!(!sessions[1].active);
+        assert!(sessions[1].focused);
+
+        assert_eq!(
+            sm.active_workspace_path(),
+            Some(PathBuf::from("/home/user/projects/other-repo"))
+        );
+        assert_eq!(sm.active_workspace_name().as_deref(), Some("other-repo"));
+
+        // Focusing alpha switches workspace resolution and view state.
+        assert!(sm.focus_session("alpha"));
+        assert!(!sm.focus_session("missing"));
+        assert_eq!(
+            sm.active_workspace_path(),
+            Some(PathBuf::from("/home/user/projects/agy-pets"))
+        );
+        assert_eq!(sm.active_workspace_name().as_deref(), Some("agy-pets"));
+        assert_eq!(
+            sm.view_state().focused_session_id.as_deref(),
+            Some("alpha")
+        );
+
+        // Record local prompt activity and verify newest-first order.
+        let t4 = t0 + Duration::from_secs(4);
+        sm.record_local_activity("Prompt: run tests".to_string(), ActivityKind::Prompt, t4);
+        let recent = sm.recent_activity(10);
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0].kind, ActivityKind::Prompt);
+        assert_eq!(recent[0].summary, "Prompt: run tests");
+        assert_eq!(recent[1].kind, ActivityKind::Completed);
+        assert_eq!(recent[3].summary, "Prompt: Ship milestone 5");
+
+        // Cap at MAX_ACTIVITY_ENTRIES.
+        for idx in 0..(MAX_ACTIVITY_ENTRIES + 10) {
+            let mut ev = event(HookEventKind::PostToolUse, "alpha");
+            ev.tool_name = Some("read_file".to_string());
+            ev.tool_target = Some(format!("file_{idx}.rs"));
+            sm.apply_event(ev, t4 + Duration::from_millis(idx as u64 + 1));
+        }
+        let capped = sm.recent_activity(100);
+        assert_eq!(capped.len(), MAX_ACTIVITY_ENTRIES);
+        assert_eq!(
+            capped[0].summary,
+            format!("Reading file_{}.rs", MAX_ACTIVITY_ENTRIES + 9)
+        );
+
+        sm.clear_activity();
+        assert!(sm.recent_activity(10).is_empty());
     }
 }

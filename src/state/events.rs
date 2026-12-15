@@ -40,6 +40,8 @@ pub struct HookEvent {
     #[serde(default)]
     pub workspace_name: Option<String>,
     #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
     pub last_user_input: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,

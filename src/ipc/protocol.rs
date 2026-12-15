@@ -107,6 +107,7 @@ mod tests {
                 kind: HookEventKind::PreToolUse,
                 conversation_id: "conv-123".to_string(),
                 workspace_name: Some("agy-pets".to_string()),
+                workspace_path: Some("/home/user/projects/agy-pets".to_string()),
                 last_user_input: Some("Implement milestone 2".to_string()),
                 tool_name: Some("read_file".to_string()),
                 tool_target: Some("src/main.rs".to_string()),

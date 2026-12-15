@@ -279,6 +279,7 @@ mod tests {
             kind: HookEventKind::PreInvocation,
             conversation_id: conv_id.to_string(),
             workspace_name: Some("agy-pets".to_string()),
+            workspace_path: None,
             last_user_input: Some("Test task".to_string()),
             tool_name: None,
             tool_target: None,

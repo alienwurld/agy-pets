@@ -175,6 +175,120 @@ pub const APP_CSS: &str = r#"
 .agy-action-btn-danger label {
     color: #ffd3d3;
 }
+
+.agy-prompt-entry {
+    background-color: rgba(12, 14, 19, 0.85);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    padding: 7px 10px;
+    color: #eef1f7;
+    caret-color: #9ed0ff;
+    font-size: 12.5px;
+}
+
+.agy-prompt-entry:focus {
+    border-color: rgba(128, 186, 255, 0.72);
+}
+
+.agy-send-btn {
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    border-radius: 8px;
+    border: 1px solid rgba(128, 186, 255, 0.55);
+    background-color: rgba(102, 168, 255, 0.28);
+    color: #eef5ff;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.agy-send-btn label {
+    color: #eef5ff;
+}
+
+.agy-send-btn:hover {
+    background-color: rgba(102, 168, 255, 0.42);
+    border-color: rgba(154, 202, 255, 0.80);
+}
+
+.agy-send-btn:disabled {
+    background-color: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.08);
+    color: rgba(220, 226, 236, 0.35);
+}
+
+.agy-send-btn:disabled label {
+    color: rgba(220, 226, 236, 0.35);
+}
+
+.agy-backend-pill {
+    background-color: rgba(102, 168, 255, 0.16);
+    border: 1px solid rgba(128, 186, 255, 0.32);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 700;
+    color: #a8d4ff;
+}
+
+.agy-feedback-ok {
+    font-size: 11px;
+    color: #8ee6b0;
+}
+
+.agy-feedback-err {
+    font-size: 11px;
+    color: #ff9e9e;
+}
+
+.agy-activity-row {
+    padding: 4px 6px;
+    border-radius: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.agy-activity-row:hover {
+    background-color: rgba(255, 255, 255, 0.05);
+}
+
+.agy-activity-summary {
+    font-size: 11.5px;
+    color: #e6ebf5;
+}
+
+.agy-activity-time {
+    font-size: 10.5px;
+    color: rgba(205, 214, 230, 0.56);
+}
+
+.agy-dot-active {
+    font-size: 10.5px;
+    color: #6be6a3;
+}
+
+.agy-dot-idle {
+    font-size: 10.5px;
+    color: rgba(196, 206, 224, 0.45);
+}
+
+.agy-dot-error {
+    font-size: 10.5px;
+    color: #ff8787;
+}
+
+.agy-dot-prompt {
+    font-size: 10.5px;
+    color: #9ed0ff;
+}
+
+.agy-empty-state {
+    font-size: 11.5px;
+    color: rgba(205, 214, 230, 0.62);
+    padding: 10px 4px;
+}
 "#;
 
 /// Summary of one discovered pet shown in switcher menus.
@@ -380,7 +494,15 @@ fn format_pet_menu_label(pet: &PetMenuItem) -> String {
     }
 }
 
+/// Preferred vertical placement relative to the anchor rectangle.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PopoverPlacement {
+    PreferAbove,
+    PreferBelow,
+}
+
 /// Compute `(x, y)` root position for a popover anchored above (or below if clipped) `anchor`.
+#[cfg(test)]
 pub fn compute_popover_position(
     anchor_x: i32,
     anchor_y: i32,
@@ -389,6 +511,30 @@ pub fn compute_popover_position(
     pop_w: i32,
     pop_h: i32,
     workarea: ScreenRect,
+) -> (i32, i32) {
+    compute_popover_position_with_placement(
+        anchor_x,
+        anchor_y,
+        anchor_w,
+        anchor_h,
+        pop_w,
+        pop_h,
+        workarea,
+        PopoverPlacement::PreferAbove,
+    )
+}
+
+/// Compute `(x, y)` root position for a popover using `placement`, flipping if clipped by `workarea`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_popover_position_with_placement(
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    anchor_h: i32,
+    pop_w: i32,
+    pop_h: i32,
+    workarea: ScreenRect,
+    placement: PopoverPlacement,
 ) -> (i32, i32) {
     const GAP_PX: i32 = 8;
     const MARGIN_PX: i32 = 8;
@@ -402,13 +548,113 @@ pub fn compute_popover_position(
     let min_y = workarea.y + MARGIN_PX;
     let max_y = (workarea.y + workarea.height - safe_h - MARGIN_PX).max(min_y);
 
-    let raw_y = if above_y >= min_y || below_y > max_y {
-        above_y
-    } else {
-        below_y
+    let raw_y = match placement {
+        PopoverPlacement::PreferAbove => {
+            if above_y >= min_y || below_y > max_y {
+                above_y
+            } else {
+                below_y
+            }
+        }
+        PopoverPlacement::PreferBelow => {
+            if below_y <= max_y || above_y < min_y {
+                below_y
+            } else {
+                above_y
+            }
+        }
     };
 
     x11::clamp_window_to_workarea(desired_x, raw_y, safe_w, safe_h, workarea, MARGIN_PX)
+}
+
+pub(crate) fn create_popover_window<C>(
+    parent: &gtk::Window,
+    title: &str,
+    on_close: C,
+) -> gtk::Window
+where
+    C: Fn() + 'static,
+{
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title(title);
+    window.set_type_hint(gdk::WindowTypeHint::Utility);
+    window.set_transient_for(Some(parent));
+    window.set_decorated(false);
+    window.set_resizable(false);
+    window.set_skip_taskbar_hint(true);
+    window.set_skip_pager_hint(true);
+    window.set_keep_above(true);
+    window.set_app_paintable(true);
+    window.set_accept_focus(true);
+    window.style_context().add_class("agy-popover-window");
+
+    if let Some(screen) = WidgetExt::screen(&window) {
+        if let Some(visual) = screen.rgba_visual() {
+            window.set_visual(Some(&visual));
+        }
+    }
+
+    window.connect_draw(|_, cr| {
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        let _ = cr.paint();
+        cr.set_operator(cairo::Operator::Over);
+        glib::Propagation::Proceed
+    });
+
+    let on_close = Rc::new(on_close);
+    {
+        let close_esc = Rc::clone(&on_close);
+        window.connect_key_press_event(move |_, key| {
+            if key.keyval() == gdk::keys::constants::Escape {
+                let cb = Rc::clone(&close_esc);
+                glib::idle_add_local_once(move || cb());
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    {
+        let close_focus = Rc::clone(&on_close);
+        window.connect_focus_out_event(move |_, _| {
+            let cb = Rc::clone(&close_focus);
+            glib::idle_add_local_once(move || cb());
+            glib::Propagation::Proceed
+        });
+    }
+
+    window
+}
+
+pub(crate) fn reposition_popover_window(
+    window: &gtk::Window,
+    anchor_rect_root: (i32, i32, i32, i32),
+    min_w: i32,
+    min_h: i32,
+    placement: PopoverPlacement,
+) {
+    let (_, nat) = window.preferred_size();
+    let pop_w = nat.width.max(min_w);
+    let pop_h = nat.height.max(min_h);
+    window.resize(pop_w, pop_h);
+
+    let (ax, ay, aw, ah) = anchor_rect_root;
+    let center_x = ax + aw / 2;
+    let center_y = ay + ah / 2;
+    let workarea = x11::monitor_workarea_at(center_x, center_y)
+        .or_else(x11::primary_workarea)
+        .unwrap_or(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+
+    let (px, py) =
+        compute_popover_position_with_placement(ax, ay, aw, ah, pop_w, pop_h, workarea, placement);
+    window.move_(px, py);
 }
 
 /// Floating borderless `⌃` popover window for instant pet switching and settings toggles.
@@ -429,55 +675,7 @@ impl QuickPopover {
         F: Fn(MenuAction) + 'static,
         C: Fn() + 'static,
     {
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
-        window.set_title("agy-pets switcher");
-        window.set_type_hint(gdk::WindowTypeHint::Utility);
-        window.set_transient_for(Some(parent));
-        window.set_decorated(false);
-        window.set_resizable(false);
-        window.set_skip_taskbar_hint(true);
-        window.set_skip_pager_hint(true);
-        window.set_keep_above(true);
-        window.set_app_paintable(true);
-        window.set_accept_focus(true);
-        window.style_context().add_class("agy-popover-window");
-
-        if let Some(screen) = WidgetExt::screen(&window) {
-            if let Some(visual) = screen.rgba_visual() {
-                window.set_visual(Some(&visual));
-            }
-        }
-
-        window.connect_draw(|_, cr| {
-            cr.set_operator(cairo::Operator::Source);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
-            let _ = cr.paint();
-            cr.set_operator(cairo::Operator::Over);
-            glib::Propagation::Proceed
-        });
-
-        let on_close = Rc::new(on_close);
-        {
-            let close_esc = Rc::clone(&on_close);
-            window.connect_key_press_event(move |_, key| {
-                if key.keyval() == gdk::keys::constants::Escape {
-                    let cb = Rc::clone(&close_esc);
-                    glib::idle_add_local_once(move || cb());
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            });
-        }
-        {
-            let close_focus = Rc::clone(&on_close);
-            window.connect_focus_out_event(move |_, _| {
-                let cb = Rc::clone(&close_focus);
-                glib::idle_add_local_once(move || cb());
-                glib::Propagation::Proceed
-            });
-        }
-
+        let window = create_popover_window(parent, "agy-pets switcher", on_close);
         let popover = Self { window };
         popover.refresh(snapshot, anchor_rect_root, on_action);
         popover.window.present();
@@ -502,25 +700,13 @@ impl QuickPopover {
     }
 
     pub fn reposition(&self, anchor_rect_root: (i32, i32, i32, i32)) {
-        let (_, nat) = self.window.preferred_size();
-        let pop_w = nat.width.max(264);
-        let pop_h = nat.height.max(120);
-        self.window.resize(pop_w, pop_h);
-
-        let (ax, ay, aw, ah) = anchor_rect_root;
-        let center_x = ax + aw / 2;
-        let center_y = ay + ah / 2;
-        let workarea = x11::monitor_workarea_at(center_x, center_y)
-            .or_else(x11::primary_workarea)
-            .unwrap_or(ScreenRect {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            });
-
-        let (px, py) = compute_popover_position(ax, ay, aw, ah, pop_w, pop_h, workarea);
-        self.window.move_(px, py);
+        reposition_popover_window(
+            &self.window,
+            anchor_rect_root,
+            264,
+            120,
+            PopoverPlacement::PreferAbove,
+        );
     }
 
     pub fn close(&self) {
@@ -761,7 +947,7 @@ where
     container.pack_start(&btn, false, false, 0);
 }
 
-fn add_popover_separator(container: &gtk::Box) {
+pub(crate) fn add_popover_separator(container: &gtk::Box) {
     let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
     sep.style_context().add_class("agy-popover-sep");
     container.pack_start(&sep, false, false, 0);
@@ -800,6 +986,33 @@ mod tests {
         let (x3, y3) = compute_popover_position(3760, 900, 138, 40, 264, 340, right_monitor);
         assert_eq!(x3, 1920 + 1920 - 264 - 8);
         assert_eq!(y3, 900 - 340 - 8);
+
+        // PreferBelow places 8px below anchor when space permits, and flips above near bottom.
+        let (xb1, yb1) = compute_popover_position_with_placement(
+            500,
+            400,
+            138,
+            40,
+            312,
+            120,
+            area,
+            PopoverPlacement::PreferBelow,
+        );
+        assert_eq!(xb1, 413);
+        assert_eq!(yb1, 400 + 40 + 8);
+
+        let (xb2, yb2) = compute_popover_position_with_placement(
+            1750,
+            990,
+            138,
+            40,
+            312,
+            120,
+            area,
+            PopoverPlacement::PreferBelow,
+        );
+        assert_eq!(xb2, 1920 - 312 - 8);
+        assert_eq!(yb2, 990 - 120 - 8);
     }
 
     #[test]

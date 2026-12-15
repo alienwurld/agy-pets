@@ -36,6 +36,8 @@ pub struct AppConfig {
     pub idle_wander: bool,
     pub auto_start_from_hooks: bool,
     pub pet_dirs: Vec<String>,
+    pub agy_cli_path: Option<String>,
+    pub prompt_bridge_socket: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -55,12 +57,14 @@ impl Default for AppConfig {
                 "~/.config/agy-pets/pets".to_string(),
                 "~/.codex/pets".to_string(),
             ],
+            agy_cli_path: None,
+            prompt_bridge_socket: None,
         }
     }
 }
 
 impl AppConfig {
-    /// Return a normalized copy with clamped finite scale and trimmed `active_pet`.
+    /// Return a normalized copy with clamped finite scale and trimmed optional strings.
     pub fn sanitized(mut self) -> Self {
         self.scale = sanitize_scale(self.scale);
         self.active_pet = self
@@ -69,7 +73,37 @@ impl AppConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        self.agy_cli_path = self
+            .agy_cli_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.prompt_bridge_socket = self
+            .prompt_bridge_socket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         self
+    }
+
+    /// Resolve an explicit `agy` CLI path override (expanding leading `~/`).
+    pub fn resolved_agy_cli_path(&self) -> Option<PathBuf> {
+        self.agy_cli_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
+    }
+
+    /// Resolve an explicit prompt bridge socket override (expanding leading `~/`).
+    pub fn resolved_prompt_bridge_socket(&self) -> Option<PathBuf> {
+        self.prompt_bridge_socket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
     }
 
     /// Resolve configured pet discovery directories (expanding leading `~/`),
@@ -404,6 +438,8 @@ unknown_future_flag = 123
             idle_wander: true,
             auto_start_from_hooks: false,
             pet_dirs: vec!["~/my-pets".to_string(), "/opt/pets".to_string()],
+            agy_cli_path: Some("  ~/bin/agy ".to_string()),
+            prompt_bridge_socket: Some("  ~/.cache/agy-pets/bridge.sock  ".to_string()),
         };
 
         let saved_path = save_config(&cfg, Some(&cfg_path)).unwrap();
@@ -422,6 +458,21 @@ unknown_future_flag = 123
         assert!(loaded.idle_wander);
         assert!(!loaded.auto_start_from_hooks);
         assert_eq!(loaded.pet_dirs, vec!["~/my-pets", "/opt/pets"]);
+        assert_eq!(loaded.agy_cli_path.as_deref(), Some("~/bin/agy"));
+        assert_eq!(
+            loaded.prompt_bridge_socket.as_deref(),
+            Some("~/.cache/agy-pets/bridge.sock")
+        );
+        if let Some(home_dir) = dirs::home_dir() {
+            assert_eq!(
+                loaded.resolved_agy_cli_path(),
+                Some(home_dir.join("bin/agy"))
+            );
+            assert_eq!(
+                loaded.resolved_prompt_bridge_socket(),
+                Some(home_dir.join(".cache/agy-pets/bridge.sock"))
+            );
+        }
 
         // Also accept inline TOML table syntax as documented in architecture-and-build-plan.md.
         fs::write(
@@ -442,6 +493,10 @@ position = { x = 1600, y = 780 }
         );
         assert!(inline_loaded.always_on_top);
         assert!(inline_loaded.auto_start_from_hooks);
+        assert_eq!(inline_loaded.agy_cli_path, None);
+        assert_eq!(inline_loaded.prompt_bridge_socket, None);
+        assert_eq!(inline_loaded.resolved_agy_cli_path(), None);
+        assert_eq!(inline_loaded.resolved_prompt_bridge_socket(), None);
 
         let _ = fs::remove_dir_all(&root);
     }

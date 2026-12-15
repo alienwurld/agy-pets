@@ -1,11 +1,13 @@
 mod ipc;
 mod pets;
+mod platform;
 mod state;
 mod ui;
 
 use std::path::PathBuf;
 use std::process;
 
+use agy_pets::config::load_ui_preferences;
 use ipc::emitter::{run_emit, EmitOptions};
 use ipc::resolve_socket_path;
 use pets::spritesheet::{AnimationState, SpriteSheet};
@@ -30,6 +32,10 @@ enum Command {
         pixel_art: bool,
         pet_dirs: Vec<PathBuf>,
         socket_path: Option<PathBuf>,
+        wander: bool,
+        no_gaze: bool,
+        pin_status: bool,
+        pin_dock: bool,
     },
 }
 
@@ -87,7 +93,22 @@ fn execute(command: Command) -> Result<(), String> {
             pixel_art,
             pet_dirs,
             socket_path,
-        } => run_daemon(pet_id, state, scale, pixel_art, pet_dirs, socket_path),
+            wander,
+            no_gaze,
+            pin_status,
+            pin_dock,
+        } => run_daemon(
+            pet_id,
+            state,
+            scale,
+            pixel_art,
+            pet_dirs,
+            socket_path,
+            wander,
+            no_gaze,
+            pin_status,
+            pin_dock,
+        ),
     }
 }
 
@@ -183,6 +204,7 @@ fn run_list(verify: bool, custom_dirs: Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_daemon(
     pet_id: Option<String>,
     state: AnimationState,
@@ -190,6 +212,10 @@ fn run_daemon(
     pixel_art: bool,
     custom_dirs: Vec<PathBuf>,
     socket_path: Option<PathBuf>,
+    wander: bool,
+    no_gaze: bool,
+    pin_status: bool,
+    pin_dock: bool,
 ) -> Result<(), String> {
     let dirs = resolve_pet_dirs(custom_dirs);
     let registry = PetRegistry::discover(&dirs);
@@ -218,6 +244,7 @@ fn run_daemon(
         }
     };
 
+    let prefs = load_ui_preferences(None);
     let sheet = SpriteSheet::load(&pet.spritesheet_path)?;
     run_pet_window(
         pet,
@@ -227,6 +254,14 @@ fn run_daemon(
             pixel_art,
             initial_state: state,
             socket_path: resolve_socket_path(socket_path.as_deref()),
+            auto_hide_status_when_idle: if pin_status {
+                false
+            } else {
+                prefs.auto_hide_status_when_idle
+            },
+            auto_hide_dock: if pin_dock { false } else { prefs.auto_hide_dock },
+            cursor_gaze: if no_gaze { false } else { prefs.cursor_gaze },
+            idle_wander: if wander { true } else { prefs.idle_wander },
         },
     )
 }
@@ -271,6 +306,10 @@ where
     let mut pixel_art = true;
     let mut pet_dirs: Vec<PathBuf> = Vec::new();
     let mut socket_path: Option<PathBuf> = None;
+    let mut wander = false;
+    let mut no_gaze = false;
+    let mut pin_status = false;
+    let mut pin_dock = false;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -328,6 +367,18 @@ where
             "--smooth" if mode == SubcommandMode::Daemon => {
                 pixel_art = false;
             }
+            "--wander" if mode == SubcommandMode::Daemon => {
+                wander = true;
+            }
+            "--no-gaze" if mode == SubcommandMode::Daemon => {
+                no_gaze = true;
+            }
+            "--pin-status" if mode == SubcommandMode::Daemon => {
+                pin_status = true;
+            }
+            "--pin-dock" if mode == SubcommandMode::Daemon => {
+                pin_dock = true;
+            }
             other => {
                 return Err(format!("unexpected argument '{other}'"));
             }
@@ -347,6 +398,10 @@ where
             pixel_art,
             pet_dirs,
             socket_path,
+            wander,
+            no_gaze,
+            pin_status,
+            pin_dock,
         }),
     }
 }
@@ -367,6 +422,10 @@ DAEMON OPTIONS:
                        waving, jumping, failed, waiting, running, review)
     --scale <FACTOR>   Display scale factor between 0.25 and 4.0 (default: 1.0)
     --smooth           Use bilinear filtering instead of pixel-art nearest-neighbor
+    --wander           Enable gentle idle wandering along the bottom of the screen
+    --no-gaze          Disable 16-direction cursor gaze tracking on v2 spritesheets
+    --pin-status       Keep the top status pill visible even when idle
+    --pin-dock         Keep the bottom floating dock always visible
     --pet-dir <PATH>   Override pet discovery directory (repeatable)
     --socket <PATH>    Override Unix domain socket path (default: ~/.cache/agy-pets/ipc.sock)
 
@@ -404,6 +463,10 @@ mod tests {
                 pixel_art: true,
                 pet_dirs: vec![],
                 socket_path: None,
+                wander: false,
+                no_gaze: false,
+                pin_status: false,
+                pin_dock: false,
             }
         );
 
@@ -417,6 +480,10 @@ mod tests {
                 "--scale",
                 "1.25",
                 "--smooth",
+                "--wander",
+                "--no-gaze",
+                "--pin-status",
+                "--pin-dock",
                 "--pet-dir",
                 "/tmp/pets",
                 "--socket",
@@ -430,6 +497,10 @@ mod tests {
                 pixel_art: false,
                 pet_dirs: vec![PathBuf::from("/tmp/pets")],
                 socket_path: Some(PathBuf::from("/tmp/agy.sock")),
+                wander: true,
+                no_gaze: true,
+                pin_status: true,
+                pin_dock: true,
             }
         );
     }

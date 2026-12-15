@@ -159,7 +159,7 @@ mod tests {
         path
     }
 
-    fn write_stub_pet(base: &PathBuf, id: &str, display_name: &str) {
+    fn write_stub_pet(base: &std::path::Path, id: &str, display_name: &str) {
         let dir = base.join(id);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("spritesheet.webp"), b"stub").unwrap();

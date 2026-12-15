@@ -283,7 +283,6 @@ impl StateMachine {
     }
 
     /// Cycle focus among currently active sessions in deterministic order.
-    #[allow(dead_code)]
     pub fn cycle_focused_session(&mut self) -> Option<String> {
         let mut active_ids: Vec<String> = self
             .sessions
@@ -310,6 +309,20 @@ impl StateMachine {
         let next = active_ids[next_idx].clone();
         self.focused_session_id = Some(next.clone());
         Some(next)
+    }
+}
+
+/// Default subtitle for an initial CLI `--state` before any Antigravity hook arrives.
+pub fn default_state_subtitle(state: AnimationState) -> &'static str {
+    match state {
+        AnimationState::Idle => "Idle",
+        AnimationState::RunningRight | AnimationState::RunningLeft => "Wandering",
+        AnimationState::Waving => "Ready",
+        AnimationState::Jumping => "Completed",
+        AnimationState::Failed => "Error",
+        AnimationState::Waiting => "Waiting",
+        AnimationState::Running => "Thinking...",
+        AnimationState::Review => "Reviewing...",
     }
 }
 

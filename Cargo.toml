@@ -1,0 +1,17 @@
+[package]
+name = "agy-pets"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native Linux desktop companion for Google Antigravity with Codex pet compatibility"
+
+[dependencies]
+gtk = { version = "0.18", features = ["v3_24"] }
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

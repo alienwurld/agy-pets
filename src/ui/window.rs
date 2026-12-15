@@ -1,24 +1,43 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::env;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::cairo::{RectangleInt, Region};
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::ipc::server::IpcServer;
+use crate::ipc::IpcMessage;
 use crate::pets::spritesheet::{AnimationState, SpriteSheet, CELL_HEIGHT, CELL_WIDTH};
 use crate::pets::PetEntry;
+use crate::state::StateMachine;
 use crate::ui::canvas;
 
 const DRAG_THRESHOLD_PX: f64 = 4.0;
 const DEFAULT_MARGIN_PX: i32 = 48;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WindowOptions {
     pub scale: f64,
     pub pixel_art: bool,
     pub initial_state: AnimationState,
+    pub socket_path: PathBuf,
+}
+
+struct CompanionRuntime {
+    sheet: Rc<SpriteSheet>,
+    state_machine: StateMachine,
+    current_animation: AnimationState,
+    frame: u32,
+    frame_timer: Option<glib::SourceId>,
+    state_timer: Option<glib::SourceId>,
+    scale: f64,
+    win_w: i32,
+    win_h: i32,
+    debug: bool,
 }
 
 /// Open the frameless, ARGB32 transparent, click-through GTK3 pet window and run the main loop.
@@ -62,13 +81,6 @@ pub fn run_pet_window(
 
     position_bottom_right(&window, win_w, win_h);
 
-    let input_region = build_input_region(&sheet, opts.initial_state, opts.scale, win_w, win_h);
-    window.input_shape_combine_region(Some(&input_region));
-    let region_on_realize = input_region.clone();
-    window.connect_realize(move |win| {
-        win.input_shape_combine_region(Some(&region_on_realize));
-    });
-
     let drawing_area = gtk::DrawingArea::new();
     drawing_area.set_size_request(win_w, win_h);
     drawing_area.add_events(
@@ -78,25 +90,56 @@ pub fn run_pet_window(
     );
     window.add(&drawing_area);
 
-    let sheet = Rc::new(sheet);
-    let frame = Rc::new(Cell::new(0u32));
-    let frame_count = sheet.frame_count(opts.initial_state);
+    let runtime = Rc::new(RefCell::new(CompanionRuntime {
+        sheet: Rc::new(sheet),
+        state_machine: StateMachine::new(opts.initial_state),
+        current_animation: opts.initial_state,
+        frame: 0,
+        frame_timer: None,
+        state_timer: None,
+        scale: opts.scale,
+        win_w,
+        win_h,
+        debug: is_debug_enabled(),
+    }));
 
     {
-        let sheet_draw = Rc::clone(&sheet);
-        let frame_draw = Rc::clone(&frame);
-        let state = opts.initial_state;
+        let rt = runtime.borrow();
+        let initial_region = build_input_region(
+            &rt.sheet,
+            rt.current_animation,
+            rt.scale,
+            rt.win_w,
+            rt.win_h,
+        );
+        window.input_shape_combine_region(Some(&initial_region));
+    }
+
+    {
+        let runtime_realize = Rc::clone(&runtime);
+        window.connect_realize(move |win| {
+            let rt = runtime_realize.borrow();
+            let region = build_input_region(
+                &rt.sheet,
+                rt.current_animation,
+                rt.scale,
+                rt.win_w,
+                rt.win_h,
+            );
+            win.input_shape_combine_region(Some(&region));
+        });
+    }
+
+    {
+        let runtime_draw = Rc::clone(&runtime);
         let scale = opts.scale;
         let pixel_art = opts.pixel_art;
         drawing_area.connect_draw(move |_, cr| {
-            canvas::draw_sprite_frame(
-                cr,
-                &sheet_draw,
-                state,
-                frame_draw.get(),
-                scale,
-                pixel_art,
-            );
+            let (sheet_draw, anim, frame_idx) = {
+                let rt = runtime_draw.borrow();
+                (Rc::clone(&rt.sheet), rt.current_animation, rt.frame)
+            };
+            canvas::draw_sprite_frame(cr, &sheet_draw, anim, frame_idx, scale, pixel_art);
             glib::Propagation::Stop
         });
     }
@@ -163,22 +206,168 @@ pub fn run_pet_window(
         }
     });
 
-    if frame_count > 1 {
-        let frame_timer = Rc::clone(&frame);
-        let drawing_area_timer = drawing_area.clone();
-        glib::timeout_add_local(
-            Duration::from_millis(opts.initial_state.frame_interval_ms()),
-            move || {
-                frame_timer.set((frame_timer.get() + 1) % frame_count);
-                drawing_area_timer.queue_draw();
-                glib::ControlFlow::Continue
-            },
-        );
+    {
+        let mut rt = runtime.borrow_mut();
+        schedule_frame_timer(&mut rt, &runtime, &drawing_area);
     }
+
+    let ipc_server = {
+        let runtime_ipc = Rc::clone(&runtime);
+        let win_ipc = window.clone();
+        let area_ipc = drawing_area.clone();
+        IpcServer::start(opts.socket_path.clone(), move |msg| match msg {
+            IpcMessage::HookEvent(ev) => {
+                {
+                    runtime_ipc
+                        .borrow_mut()
+                        .state_machine
+                        .apply_event(ev, Instant::now());
+                }
+                sync_runtime(&runtime_ipc, &win_ipc, &area_ipc);
+            }
+            IpcMessage::SelectPet { pet_id } => {
+                if runtime_ipc.borrow().debug {
+                    eprintln!(
+                        "[agy-pets] select_pet('{pet_id}') received (live switching arrives in Milestone 4)"
+                    );
+                }
+            }
+            IpcMessage::Quit => {
+                gtk::main_quit();
+            }
+        })?
+    };
+
+    glib::unix_signal_add_local(libc::SIGINT, || {
+        gtk::main_quit();
+        glib::ControlFlow::Break
+    });
+    glib::unix_signal_add_local(libc::SIGTERM, || {
+        gtk::main_quit();
+        glib::ControlFlow::Break
+    });
 
     window.show_all();
     gtk::main();
+
+    drop(ipc_server);
     Ok(())
+}
+
+fn schedule_frame_timer(
+    rt: &mut CompanionRuntime,
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    drawing_area: &gtk::DrawingArea,
+) {
+    if let Some(id) = rt.frame_timer.take() {
+        id.remove();
+    }
+
+    let count = rt.sheet.frame_count(rt.current_animation);
+    if count <= 1 {
+        return;
+    }
+
+    let rt_weak = Rc::downgrade(runtime_rc);
+    let drawing_area_timer = drawing_area.clone();
+    let interval = Duration::from_millis(rt.current_animation.frame_interval_ms());
+
+    let id = glib::timeout_add_local(interval, move || {
+        let Some(runtime) = rt_weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        {
+            let mut guard = runtime.borrow_mut();
+            let frames = guard.sheet.frame_count(guard.current_animation);
+            if frames <= 1 {
+                guard.frame_timer = None;
+                return glib::ControlFlow::Break;
+            }
+            guard.frame = (guard.frame + 1) % frames;
+        }
+        drawing_area_timer.queue_draw();
+        glib::ControlFlow::Continue
+    });
+
+    rt.frame_timer = Some(id);
+}
+
+fn sync_runtime(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+) {
+    let new_region: Option<Region>;
+    let need_redraw: bool;
+
+    {
+        let mut rt = runtime_rc.borrow_mut();
+        let view = rt.state_machine.view_state();
+
+        if view.animation != rt.current_animation {
+            if rt.debug {
+                eprintln!(
+                    "[agy-pets] state: {} -> {} ({})",
+                    rt.current_animation.name(),
+                    view.animation.name(),
+                    view.subtitle.as_deref().unwrap_or("")
+                );
+            }
+
+            rt.current_animation = view.animation;
+            rt.frame = 0;
+            schedule_frame_timer(&mut rt, runtime_rc, drawing_area);
+            new_region = Some(build_input_region(
+                &rt.sheet,
+                view.animation,
+                rt.scale,
+                rt.win_w,
+                rt.win_h,
+            ));
+            need_redraw = true;
+        } else {
+            new_region = None;
+            need_redraw = false;
+        }
+
+        if let Some(old_timer) = rt.state_timer.take() {
+            old_timer.remove();
+        }
+
+        if let Some(deadline) = rt.state_machine.next_deadline() {
+            let delay = deadline.saturating_duration_since(Instant::now());
+            let rt_weak = Rc::downgrade(runtime_rc);
+            let win_timer = window.clone();
+            let area_timer = drawing_area.clone();
+
+            let id = glib::timeout_add_local_once(delay, move || {
+                let Some(runtime) = rt_weak.upgrade() else {
+                    return;
+                };
+                {
+                    let mut guard = runtime.borrow_mut();
+                    // Clear before rescheduling: GLib already removed this one-shot source.
+                    guard.state_timer = None;
+                    guard.state_machine.tick(Instant::now());
+                }
+                sync_runtime(&runtime, &win_timer, &area_timer);
+            });
+            rt.state_timer = Some(id);
+        }
+    }
+
+    if let Some(region) = new_region {
+        window.input_shape_combine_region(Some(&region));
+    }
+    if need_redraw {
+        drawing_area.queue_draw();
+    }
+}
+
+fn is_debug_enabled() -> bool {
+    env::var("AGY_PETS_DEBUG")
+        .map(|val| matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 fn apply_rgba_visual(window: &gtk::Window) {

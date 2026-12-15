@@ -15,8 +15,10 @@ dependencies = [
  "dirs",
  "gtk",
  "image",
+ "libc",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

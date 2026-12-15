@@ -1,0 +1,94 @@
+use std::env;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::state::events::HookEvent;
+
+/// Optional environment variable overriding the default Unix domain socket path.
+pub const SOCKET_ENV_VAR: &str = "AGY_PETS_SOCKET";
+
+/// Maximum NDJSON line / buffered partial payload length accepted per IPC client (64 KiB).
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// NDJSON message envelope exchanged over `~/.cache/agy-pets/ipc.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcMessage {
+    HookEvent(HookEvent),
+    SelectPet { pet_id: String },
+    Quit,
+}
+
+/// Return the default IPC socket path (`~/.cache/agy-pets/ipc.sock`).
+pub fn default_socket_path() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(env::temp_dir)
+        .join("agy-pets")
+        .join("ipc.sock")
+}
+
+/// Resolve the socket path from an explicit CLI override, `AGY_PETS_SOCKET`, or the default path.
+pub fn resolve_socket_path(override_path: Option<&Path>) -> PathBuf {
+    if let Some(path) = override_path {
+        return path.to_path_buf();
+    }
+
+    if let Ok(env_path) = env::var(SOCKET_ENV_VAR) {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    default_socket_path()
+}
+
+/// Serialize an `IpcMessage` into a single newline-delimited JSON line.
+pub fn encode_message(msg: &IpcMessage) -> Result<Vec<u8>, String> {
+    let mut bytes =
+        serde_json::to_vec(msg).map_err(|e| format!("failed to serialize IPC message: {e}"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Deserialize a single JSON line into an `IpcMessage`.
+pub fn decode_message(line: &str) -> Result<IpcMessage, String> {
+    serde_json::from_str::<IpcMessage>(line)
+        .map_err(|e| format!("failed to parse IPC message: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::events::HookEventKind;
+
+    #[test]
+    fn round_trips_all_ipc_message_variants() {
+        let messages = vec![
+            IpcMessage::HookEvent(HookEvent {
+                kind: HookEventKind::PreToolUse,
+                conversation_id: "conv-123".to_string(),
+                workspace_name: Some("agy-pets".to_string()),
+                last_user_input: Some("Implement milestone 2".to_string()),
+                tool_name: Some("read_file".to_string()),
+                tool_target: Some("src/main.rs".to_string()),
+                error: None,
+                termination_reason: None,
+                fully_idle: None,
+            }),
+            IpcMessage::SelectPet {
+                pet_id: "roxy-migurdia".to_string(),
+            },
+            IpcMessage::Quit,
+        ];
+
+        for msg in messages {
+            let encoded = encode_message(&msg).unwrap();
+            assert!(encoded.ends_with(b"\n"));
+            let line = std::str::from_utf8(&encoded).unwrap().trim_end();
+            let decoded = decode_message(line).unwrap();
+            assert_eq!(decoded, msg);
+        }
+    }
+}

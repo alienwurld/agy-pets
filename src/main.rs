@@ -1,9 +1,13 @@
+mod ipc;
 mod pets;
+mod state;
 mod ui;
 
 use std::path::PathBuf;
 use std::process;
 
+use ipc::emitter::{run_emit, EmitOptions};
+use ipc::resolve_socket_path;
 use pets::spritesheet::{AnimationState, SpriteSheet};
 use pets::{default_pet_dirs, PetRegistry};
 use ui::window::{run_pet_window, WindowOptions};
@@ -15,20 +19,32 @@ enum Command {
         verify: bool,
         pet_dirs: Vec<PathBuf>,
     },
+    Emit {
+        socket_path: Option<PathBuf>,
+        no_auto_start: bool,
+    },
     Run {
         pet_id: Option<String>,
         state: AnimationState,
         scale: f64,
         pixel_art: bool,
         pet_dirs: Vec<PathBuf>,
+        socket_path: Option<PathBuf>,
     },
 }
 
 fn main() {
-    let args = std::env::args().skip(1);
-    let command = match parse_args(args) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_emit_mode = args.first().is_some_and(|arg| arg == "emit");
+
+    let command = match parse_args(args.into_iter()) {
         Ok(cmd) => cmd,
         Err(err) => {
+            if is_emit_mode {
+                eprintln!("warning: agy-pets emit: {err}");
+                println!("{{}}");
+                return;
+            }
             eprintln!("error: {err}\n");
             eprintln!("{}", usage_text());
             process::exit(2);
@@ -36,6 +52,11 @@ fn main() {
     };
 
     if let Err(err) = execute(command) {
+        if is_emit_mode {
+            eprintln!("warning: agy-pets emit: {err}");
+            println!("{{}}");
+            return;
+        }
         eprintln!("error: {err}");
         process::exit(1);
     }
@@ -48,13 +69,25 @@ fn execute(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::List { verify, pet_dirs } => run_list(verify, pet_dirs),
+        Command::Emit {
+            socket_path,
+            no_auto_start,
+        } => {
+            run_emit(&EmitOptions {
+                socket_path: resolve_socket_path(socket_path.as_deref()),
+                allow_auto_start: !no_auto_start,
+                config_path: None,
+            });
+            Ok(())
+        }
         Command::Run {
             pet_id,
             state,
             scale,
             pixel_art,
             pet_dirs,
-        } => run_daemon(pet_id, state, scale, pixel_art, pet_dirs),
+            socket_path,
+        } => run_daemon(pet_id, state, scale, pixel_art, pet_dirs, socket_path),
     }
 }
 
@@ -142,7 +175,9 @@ fn run_list(verify: bool, custom_dirs: Vec<PathBuf>) -> Result<(), String> {
     }
 
     if failed_count > 0 {
-        return Err(format!("{failed_count} pet spritesheet(s) failed verification"));
+        return Err(format!(
+            "{failed_count} pet spritesheet(s) failed verification"
+        ));
     }
 
     Ok(())
@@ -154,6 +189,7 @@ fn run_daemon(
     scale: f64,
     pixel_art: bool,
     custom_dirs: Vec<PathBuf>,
+    socket_path: Option<PathBuf>,
 ) -> Result<(), String> {
     let dirs = resolve_pet_dirs(custom_dirs);
     let registry = PetRegistry::discover(&dirs);
@@ -190,8 +226,16 @@ fn run_daemon(
             scale,
             pixel_art,
             initial_state: state,
+            socket_path: resolve_socket_path(socket_path.as_deref()),
         },
     )
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SubcommandMode {
+    Daemon,
+    List,
+    Emit,
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -199,13 +243,17 @@ where
     I: Iterator<Item = String>,
 {
     let mut iter = args.peekable();
-    let mut is_list = false;
+    let mut mode = SubcommandMode::Daemon;
 
     if let Some(first) = iter.peek() {
         match first.as_str() {
             "-h" | "--help" | "help" => return Ok(Command::Help),
             "list" => {
-                is_list = true;
+                mode = SubcommandMode::List;
+                iter.next();
+            }
+            "emit" => {
+                mode = SubcommandMode::Emit;
                 iter.next();
             }
             "daemon" => {
@@ -216,31 +264,42 @@ where
     }
 
     let mut verify = false;
+    let mut no_auto_start = false;
     let mut pet_id: Option<String> = None;
     let mut state = AnimationState::Idle;
     let mut scale = 1.0_f64;
     let mut pixel_art = true;
     let mut pet_dirs: Vec<PathBuf> = Vec::new();
+    let mut socket_path: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "--pet-dir" => {
+            "--pet-dir" if mode != SubcommandMode::Emit => {
                 let dir = iter
                     .next()
                     .ok_or_else(|| "--pet-dir requires a path".to_string())?;
                 pet_dirs.push(PathBuf::from(dir));
             }
-            "--verify" if is_list => {
+            "--socket" if mode != SubcommandMode::List => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--socket requires a path".to_string())?;
+                socket_path = Some(PathBuf::from(path));
+            }
+            "--no-auto-start" if mode == SubcommandMode::Emit => {
+                no_auto_start = true;
+            }
+            "--verify" if mode == SubcommandMode::List => {
                 verify = true;
             }
-            "--pet" if !is_list => {
+            "--pet" if mode == SubcommandMode::Daemon => {
                 let id = iter
                     .next()
                     .ok_or_else(|| "--pet requires a pet ID".to_string())?;
                 pet_id = Some(id);
             }
-            "--state" if !is_list => {
+            "--state" if mode == SubcommandMode::Daemon => {
                 let raw_state = iter
                     .next()
                     .ok_or_else(|| "--state requires an animation state name".to_string())?;
@@ -252,10 +311,10 @@ where
                     )
                 })?;
             }
-            "--scale" if !is_list => {
-                let raw_scale = iter
-                    .next()
-                    .ok_or_else(|| "--scale requires a number (e.g. 0.75, 1.0, 1.25)".to_string())?;
+            "--scale" if mode == SubcommandMode::Daemon => {
+                let raw_scale = iter.next().ok_or_else(|| {
+                    "--scale requires a number (e.g. 0.75, 1.0, 1.25)".to_string()
+                })?;
                 let parsed: f64 = raw_scale
                     .parse()
                     .map_err(|_| format!("invalid --scale value '{raw_scale}'"))?;
@@ -266,7 +325,7 @@ where
                 }
                 scale = parsed;
             }
-            "--smooth" if !is_list => {
+            "--smooth" if mode == SubcommandMode::Daemon => {
                 pixel_art = false;
             }
             other => {
@@ -275,16 +334,20 @@ where
         }
     }
 
-    if is_list {
-        Ok(Command::List { verify, pet_dirs })
-    } else {
-        Ok(Command::Run {
+    match mode {
+        SubcommandMode::List => Ok(Command::List { verify, pet_dirs }),
+        SubcommandMode::Emit => Ok(Command::Emit {
+            socket_path,
+            no_auto_start,
+        }),
+        SubcommandMode::Daemon => Ok(Command::Run {
             pet_id,
             state,
             scale,
             pixel_art,
             pet_dirs,
-        })
+            socket_path,
+        }),
     }
 }
 
@@ -294,6 +357,7 @@ agy-pets — Native Linux desktop companion for Google Antigravity
 
 USAGE:
     agy-pets [daemon] [OPTIONS]
+    agy-pets emit [--socket <PATH>] [--no-auto-start]
     agy-pets list [--verify] [--pet-dir <PATH>]...
     agy-pets --help
 
@@ -304,6 +368,11 @@ DAEMON OPTIONS:
     --scale <FACTOR>   Display scale factor between 0.25 and 4.0 (default: 1.0)
     --smooth           Use bilinear filtering instead of pixel-art nearest-neighbor
     --pet-dir <PATH>   Override pet discovery directory (repeatable)
+    --socket <PATH>    Override Unix domain socket path (default: ~/.cache/agy-pets/ipc.sock)
+
+EMIT OPTIONS:
+    --socket <PATH>    Override Unix domain socket path
+    --no-auto-start    Do not auto-start the daemon if it is not running
 
 LIST OPTIONS:
     --verify           Decode all discovered spritesheets and validate grids/frames
@@ -313,6 +382,8 @@ LIST OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Path;
 
     fn to_args(items: &[&str]) -> std::vec::IntoIter<String> {
         items
@@ -332,6 +403,7 @@ mod tests {
                 scale: 1.0,
                 pixel_art: true,
                 pet_dirs: vec![],
+                socket_path: None,
             }
         );
 
@@ -346,7 +418,9 @@ mod tests {
                 "1.25",
                 "--smooth",
                 "--pet-dir",
-                "/tmp/pets"
+                "/tmp/pets",
+                "--socket",
+                "/tmp/agy.sock",
             ]))
             .unwrap(),
             Command::Run {
@@ -355,12 +429,13 @@ mod tests {
                 scale: 1.25,
                 pixel_art: false,
                 pet_dirs: vec![PathBuf::from("/tmp/pets")],
+                socket_path: Some(PathBuf::from("/tmp/agy.sock")),
             }
         );
     }
 
     #[test]
-    fn parses_list_and_rejects_invalid_scale() {
+    fn parses_list_emit_and_rejects_invalid_args() {
         assert_eq!(
             parse_args(to_args(&["list", "--verify"])).unwrap(),
             Command::List {
@@ -369,7 +444,110 @@ mod tests {
             }
         );
 
+        assert_eq!(
+            parse_args(to_args(&["emit"])).unwrap(),
+            Command::Emit {
+                socket_path: None,
+                no_auto_start: false,
+            }
+        );
+
+        assert_eq!(
+            parse_args(to_args(&[
+                "emit",
+                "--socket",
+                "/tmp/test.sock",
+                "--no-auto-start"
+            ]))
+            .unwrap(),
+            Command::Emit {
+                socket_path: Some(PathBuf::from("/tmp/test.sock")),
+                no_auto_start: true,
+            }
+        );
+
         assert!(parse_args(to_args(&["--scale", "0"])).is_err());
         assert!(parse_args(to_args(&["--state", "dancing"])).is_err());
+        assert!(parse_args(to_args(&["emit", "--pet", "fern"])).is_err());
+    }
+
+    #[test]
+    fn validates_plugin_manifest_and_hooks_schema() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin");
+
+        let plugin_raw = fs::read_to_string(root.join("plugin.json")).unwrap();
+        let plugin_json: serde_json::Value = serde_json::from_str(&plugin_raw).unwrap();
+        let plugin_obj = plugin_json.as_object().unwrap();
+        assert_eq!(
+            plugin_obj.get("name").and_then(|v| v.as_str()),
+            Some("agy-pets")
+        );
+        assert!(plugin_obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty()));
+        let allowed_plugin_keys = [
+            "name",
+            "displayName",
+            "version",
+            "description",
+            "logo",
+            "suggestedPrompts",
+            "author",
+            "homepage",
+            "repository",
+            "disabled",
+        ];
+        for key in plugin_obj.keys() {
+            assert!(
+                allowed_plugin_keys.contains(&key.as_str()),
+                "unexpected top-level plugin.json field '{key}'"
+            );
+        }
+
+        let hooks_raw = fs::read_to_string(root.join("hooks.json")).unwrap();
+        let hooks_json: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
+        let hook_entry = hooks_json
+            .get("agy-pets")
+            .and_then(|v| v.as_object())
+            .expect("hooks.json must contain top-level 'agy-pets' hook");
+
+        for flat_event in ["SessionStart", "PreInvocation", "Stop"] {
+            let handlers = hook_entry
+                .get(flat_event)
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("missing flat handler array for {flat_event}"));
+            assert!(!handlers.is_empty());
+            assert_eq!(
+                handlers[0].get("type").and_then(|v| v.as_str()),
+                Some("command")
+            );
+            assert!(handlers[0]
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cmd| cmd.contains("agy-pets")));
+        }
+
+        for grouped_event in ["PreToolUse", "PostToolUse"] {
+            let groups = hook_entry
+                .get(grouped_event)
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("missing grouped matcher array for {grouped_event}"));
+            assert!(!groups.is_empty());
+            assert_eq!(groups[0].get("matcher").and_then(|v| v.as_str()), Some("*"));
+            let handlers = groups[0]
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .unwrap();
+            assert!(!handlers.is_empty());
+            assert_eq!(
+                handlers[0].get("type").and_then(|v| v.as_str()),
+                Some("command")
+            );
+            assert!(handlers[0]
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cmd| cmd.contains("agy-pets")));
+        }
     }
 }

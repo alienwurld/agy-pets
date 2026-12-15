@@ -487,4 +487,45 @@ mod tests {
         let pixel = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
         assert_eq!(pixel, 0x8080_0000);
     }
+
+    #[test]
+    fn replacing_spritesheet_drops_cairo_surface_without_leaking_memory() {
+        let root = temp_dir("swap-mem");
+        let v1_path = root.join("v1.png");
+        let v2_path = root.join("v2.png");
+        build_synthetic_sheet(V1_ROWS)
+            .save_with_format(&v1_path, ImageFormat::Png)
+            .unwrap();
+        build_synthetic_sheet(V2_ROWS)
+            .save_with_format(&v2_path, ImageFormat::Png)
+            .unwrap();
+
+        let mut active = SpriteSheet::load(&v2_path).unwrap();
+        assert_eq!(active.cols(), GRID_COLS);
+        let baseline_rss_kb = read_self_rss_kb();
+
+        // Swap across v1 and v2 sheets 20 times (~250 MB cumulative if surfaces leaked).
+        for idx in 0..20 {
+            let next_path = if idx % 2 == 0 { &v1_path } else { &v2_path };
+            active = SpriteSheet::load(next_path).unwrap();
+            assert_eq!(active.cols(), GRID_COLS);
+        }
+
+        let final_rss_kb = read_self_rss_kb();
+        if let (Some(before), Some(after)) = (baseline_rss_kb, final_rss_kb) {
+            let growth_kb = after.saturating_sub(before);
+            assert!(
+                growth_kb < 32 * 1024,
+                "expected flat RSS across 20 sheet swaps, grew by {growth_kb} KiB"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn read_self_rss_kb() -> Option<u64> {
+        let raw = fs::read_to_string("/proc/self/statm").ok()?;
+        let resident_pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
+        Some(resident_pages * 4)
+    }
 }

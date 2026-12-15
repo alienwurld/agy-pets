@@ -6,12 +6,14 @@ mod ui;
 
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
-use agy_pets::config::load_ui_preferences;
+use agy_pets::config::{load_config, load_or_create_config, save_config, MAX_SCALE, MIN_SCALE};
+use ipc::client::{send_control_message, ControlError};
 use ipc::emitter::{run_emit, EmitOptions};
-use ipc::resolve_socket_path;
+use ipc::{resolve_socket_path, IpcMessage};
 use pets::spritesheet::{AnimationState, SpriteSheet};
-use pets::{default_pet_dirs, PetRegistry};
+use pets::PetRegistry;
 use ui::window::{run_pet_window, WindowOptions};
 
 #[derive(Debug, PartialEq)]
@@ -20,18 +22,33 @@ enum Command {
     List {
         verify: bool,
         pet_dirs: Vec<PathBuf>,
+        config_path: Option<PathBuf>,
     },
     Emit {
         socket_path: Option<PathBuf>,
         no_auto_start: bool,
+        config_path: Option<PathBuf>,
+    },
+    Select {
+        pet_id: String,
+        socket_path: Option<PathBuf>,
+        pet_dirs: Vec<PathBuf>,
+        config_path: Option<PathBuf>,
+    },
+    Quit {
+        socket_path: Option<PathBuf>,
+    },
+    Reload {
+        socket_path: Option<PathBuf>,
     },
     Run {
         pet_id: Option<String>,
         state: AnimationState,
-        scale: f64,
-        pixel_art: bool,
+        scale: Option<f64>,
+        pixel_art: Option<bool>,
         pet_dirs: Vec<PathBuf>,
         socket_path: Option<PathBuf>,
+        config_path: Option<PathBuf>,
         wander: bool,
         no_gaze: bool,
         pin_status: bool,
@@ -74,18 +91,31 @@ fn execute(command: Command) -> Result<(), String> {
             println!("{}", usage_text());
             Ok(())
         }
-        Command::List { verify, pet_dirs } => run_list(verify, pet_dirs),
+        Command::List {
+            verify,
+            pet_dirs,
+            config_path,
+        } => run_list(verify, pet_dirs, config_path),
         Command::Emit {
             socket_path,
             no_auto_start,
+            config_path,
         } => {
             run_emit(&EmitOptions {
                 socket_path: resolve_socket_path(socket_path.as_deref()),
                 allow_auto_start: !no_auto_start,
-                config_path: None,
+                config_path,
             });
             Ok(())
         }
+        Command::Select {
+            pet_id,
+            socket_path,
+            pet_dirs,
+            config_path,
+        } => run_select(pet_id, socket_path, pet_dirs, config_path),
+        Command::Quit { socket_path } => run_quit(socket_path),
+        Command::Reload { socket_path } => run_reload(socket_path),
         Command::Run {
             pet_id,
             state,
@@ -93,6 +123,7 @@ fn execute(command: Command) -> Result<(), String> {
             pixel_art,
             pet_dirs,
             socket_path,
+            config_path,
             wander,
             no_gaze,
             pin_status,
@@ -104,6 +135,7 @@ fn execute(command: Command) -> Result<(), String> {
             pixel_art,
             pet_dirs,
             socket_path,
+            config_path,
             wander,
             no_gaze,
             pin_status,
@@ -112,16 +144,21 @@ fn execute(command: Command) -> Result<(), String> {
     }
 }
 
-fn resolve_pet_dirs(custom_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+fn resolve_pet_dirs(custom_dirs: Vec<PathBuf>, configured_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     if custom_dirs.is_empty() {
-        default_pet_dirs()
+        configured_dirs
     } else {
         custom_dirs
     }
 }
 
-fn run_list(verify: bool, custom_dirs: Vec<PathBuf>) -> Result<(), String> {
-    let dirs = resolve_pet_dirs(custom_dirs);
+fn run_list(
+    verify: bool,
+    custom_dirs: Vec<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<(), String> {
+    let cfg = load_config(config_path.as_deref());
+    let dirs = resolve_pet_dirs(custom_dirs, cfg.resolved_pet_dirs());
     let registry = PetRegistry::discover(&dirs);
 
     if registry.is_empty() {
@@ -140,10 +177,20 @@ fn run_list(verify: bool, custom_dirs: Vec<PathBuf>) -> Result<(), String> {
             .map(|v| format!("v{v}"))
             .unwrap_or_else(|| "v?".to_string());
         let kind = pet.manifest.kind.as_deref().unwrap_or("unknown");
+        let active_marker = if cfg
+            .active_pet
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&pet.manifest.id))
+        {
+            " [active]"
+        } else {
+            ""
+        };
 
         println!(
-            "{}  ({} | {} | {})  [{}]",
+            "{}{}  ({} | {} | {})  [{}]",
             pet.manifest.id,
+            active_marker,
             pet.manifest.display_name,
             version,
             kind,
@@ -204,20 +251,126 @@ fn run_list(verify: bool, custom_dirs: Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn run_select(
+    pet_id: String,
+    socket_path: Option<PathBuf>,
+    custom_dirs: Vec<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<(), String> {
+    let socket = resolve_socket_path(socket_path.as_deref());
+    match send_control_message(
+        &socket,
+        &IpcMessage::SelectPet {
+            pet_id: pet_id.clone(),
+        },
+        Duration::from_secs(3),
+    ) {
+        Ok(Some(reply)) => {
+            if reply.ok {
+                println!("{}", reply.message);
+                Ok(())
+            } else {
+                Err(reply.message)
+            }
+        }
+        Ok(None) => {
+            println!("Sent select request for '{pet_id}'.");
+            Ok(())
+        }
+        Err(ControlError::Protocol(err)) => Err(err),
+        Err(ControlError::DaemonUnavailable(_)) => {
+            let mut cfg = load_config(config_path.as_deref());
+            let dirs = resolve_pet_dirs(custom_dirs, cfg.resolved_pet_dirs());
+            let registry = PetRegistry::discover(&dirs);
+            if registry.is_empty() {
+                let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+                return Err(format!("no pets found (searched: {})", searched.join(", ")));
+            }
+
+            let pet = match registry.select(Some(&pet_id)) {
+                Some(pet) => pet,
+                None => {
+                    let available: Vec<&str> = registry
+                        .entries()
+                        .iter()
+                        .map(|e| e.manifest.id.as_str())
+                        .collect();
+                    return Err(format!(
+                        "unknown pet '{pet_id}'. Available pets: {}",
+                        available.join(", ")
+                    ));
+                }
+            };
+
+            cfg.active_pet = Some(pet.manifest.id.clone());
+            save_config(&cfg, config_path.as_deref())?;
+            println!(
+                "Selected '{}' ({}) in config (daemon not currently running).",
+                pet.manifest.display_name, pet.manifest.id
+            );
+            Ok(())
+        }
+    }
+}
+
+fn run_quit(socket_path: Option<PathBuf>) -> Result<(), String> {
+    let socket = resolve_socket_path(socket_path.as_deref());
+    match send_control_message(&socket, &IpcMessage::Quit, Duration::from_millis(500)) {
+        Ok(Some(reply)) => {
+            if reply.ok {
+                println!("{}", reply.message);
+                Ok(())
+            } else {
+                Err(reply.message)
+            }
+        }
+        Ok(None) => {
+            println!("Sent quit signal to agy-pets daemon.");
+            Ok(())
+        }
+        Err(ControlError::DaemonUnavailable(_)) => {
+            println!("agy-pets daemon is not running.");
+            Ok(())
+        }
+        Err(ControlError::Protocol(err)) => Err(err),
+    }
+}
+
+fn run_reload(socket_path: Option<PathBuf>) -> Result<(), String> {
+    let socket = resolve_socket_path(socket_path.as_deref());
+    match send_control_message(&socket, &IpcMessage::ReloadPets, Duration::from_secs(3)) {
+        Ok(Some(reply)) => {
+            if reply.ok {
+                println!("{}", reply.message);
+                Ok(())
+            } else {
+                Err(reply.message)
+            }
+        }
+        Ok(None) => {
+            println!("Sent reload request to agy-pets daemon.");
+            Ok(())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_daemon(
     pet_id: Option<String>,
     state: AnimationState,
-    scale: f64,
-    pixel_art: bool,
+    scale_override: Option<f64>,
+    pixel_art_override: Option<bool>,
     custom_dirs: Vec<PathBuf>,
     socket_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
     wander: bool,
     no_gaze: bool,
     pin_status: bool,
     pin_dock: bool,
 ) -> Result<(), String> {
-    let dirs = resolve_pet_dirs(custom_dirs);
+    let (resolved_cfg_path, cfg) = load_or_create_config(config_path.as_deref());
+    let dirs = resolve_pet_dirs(custom_dirs, cfg.resolved_pet_dirs());
     let registry = PetRegistry::discover(&dirs);
 
     if registry.is_empty() {
@@ -228,30 +381,49 @@ fn run_daemon(
         ));
     }
 
-    let pet = match registry.select(pet_id.as_deref()) {
-        Some(pet) => pet,
-        None => {
-            let requested = pet_id.as_deref().unwrap_or_default();
-            let available: Vec<&str> = registry
-                .entries()
-                .iter()
-                .map(|e| e.manifest.id.as_str())
-                .collect();
-            return Err(format!(
-                "unknown pet '{requested}'. Available pets: {}",
-                available.join(", ")
-            ));
+    let pet = if let Some(requested) = pet_id.as_deref() {
+        match registry.select(Some(requested)) {
+            Some(pet) => pet.clone(),
+            None => {
+                let available: Vec<&str> = registry
+                    .entries()
+                    .iter()
+                    .map(|e| e.manifest.id.as_str())
+                    .collect();
+                return Err(format!(
+                    "unknown pet '{requested}'. Available pets: {}",
+                    available.join(", ")
+                ));
+            }
         }
+    } else {
+        cfg.active_pet
+            .as_deref()
+            .and_then(|id| registry.select(Some(id)))
+            .or_else(|| registry.select(None))
+            .cloned()
+            .ok_or_else(|| "no pets available".to_string())?
     };
 
-    let prefs = load_ui_preferences(None);
     let sheet = SpriteSheet::load(&pet.spritesheet_path)?;
+    let scale = scale_override.unwrap_or(cfg.scale);
+    let pixel_art = pixel_art_override.unwrap_or(cfg.pixel_art_filtering);
+    let always_on_top = cfg.always_on_top;
+    let initial_position = cfg.position;
+    let prefs = cfg.ui_preferences();
+
     run_pet_window(
-        pet,
+        &pet,
         sheet,
         WindowOptions {
+            registry,
+            pet_dirs: dirs,
+            config_path: resolved_cfg_path,
+            config: cfg,
             scale,
             pixel_art,
+            always_on_top,
+            initial_position,
             initial_state: state,
             socket_path: resolve_socket_path(socket_path.as_deref()),
             auto_hide_status_when_idle: if pin_status {
@@ -271,6 +443,9 @@ enum SubcommandMode {
     Daemon,
     List,
     Emit,
+    Select,
+    Quit,
+    Reload,
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -291,6 +466,18 @@ where
                 mode = SubcommandMode::Emit;
                 iter.next();
             }
+            "select" => {
+                mode = SubcommandMode::Select;
+                iter.next();
+            }
+            "quit" => {
+                mode = SubcommandMode::Quit;
+                iter.next();
+            }
+            "reload" => {
+                mode = SubcommandMode::Reload;
+                iter.next();
+            }
             "daemon" => {
                 iter.next();
             }
@@ -302,10 +489,11 @@ where
     let mut no_auto_start = false;
     let mut pet_id: Option<String> = None;
     let mut state = AnimationState::Idle;
-    let mut scale = 1.0_f64;
-    let mut pixel_art = true;
+    let mut scale: Option<f64> = None;
+    let mut pixel_art: Option<bool> = None;
     let mut pet_dirs: Vec<PathBuf> = Vec::new();
     let mut socket_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
     let mut wander = false;
     let mut no_gaze = false;
     let mut pin_status = false;
@@ -314,7 +502,12 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "--pet-dir" if mode != SubcommandMode::Emit => {
+            "--pet-dir"
+                if matches!(
+                    mode,
+                    SubcommandMode::Daemon | SubcommandMode::List | SubcommandMode::Select
+                ) =>
+            {
                 let dir = iter
                     .next()
                     .ok_or_else(|| "--pet-dir requires a path".to_string())?;
@@ -325,6 +518,20 @@ where
                     .next()
                     .ok_or_else(|| "--socket requires a path".to_string())?;
                 socket_path = Some(PathBuf::from(path));
+            }
+            "--config"
+                if matches!(
+                    mode,
+                    SubcommandMode::Daemon
+                        | SubcommandMode::List
+                        | SubcommandMode::Emit
+                        | SubcommandMode::Select
+                ) =>
+            {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--config requires a path".to_string())?;
+                config_path = Some(PathBuf::from(path));
             }
             "--no-auto-start" if mode == SubcommandMode::Emit => {
                 no_auto_start = true;
@@ -357,15 +564,15 @@ where
                 let parsed: f64 = raw_scale
                     .parse()
                     .map_err(|_| format!("invalid --scale value '{raw_scale}'"))?;
-                if !parsed.is_finite() || !(0.25..=4.0).contains(&parsed) {
+                if !parsed.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&parsed) {
                     return Err(format!(
-                        "--scale must be between 0.25 and 4.0, got {parsed}"
+                        "--scale must be between {MIN_SCALE} and {MAX_SCALE}, got {parsed}"
                     ));
                 }
-                scale = parsed;
+                scale = Some(parsed);
             }
             "--smooth" if mode == SubcommandMode::Daemon => {
-                pixel_art = false;
+                pixel_art = Some(false);
             }
             "--wander" if mode == SubcommandMode::Daemon => {
                 wander = true;
@@ -379,6 +586,16 @@ where
             "--pin-dock" if mode == SubcommandMode::Daemon => {
                 pin_dock = true;
             }
+            other if mode == SubcommandMode::Select && !other.starts_with('-') => {
+                if pet_id.is_some() {
+                    return Err(format!("unexpected extra pet ID '{other}'"));
+                }
+                let trimmed = other.trim();
+                if trimmed.is_empty() {
+                    return Err("pet ID cannot be empty".to_string());
+                }
+                pet_id = Some(trimmed.to_string());
+            }
             other => {
                 return Err(format!("unexpected argument '{other}'"));
             }
@@ -386,11 +603,27 @@ where
     }
 
     match mode {
-        SubcommandMode::List => Ok(Command::List { verify, pet_dirs }),
+        SubcommandMode::List => Ok(Command::List {
+            verify,
+            pet_dirs,
+            config_path,
+        }),
         SubcommandMode::Emit => Ok(Command::Emit {
             socket_path,
             no_auto_start,
+            config_path,
         }),
+        SubcommandMode::Select => {
+            let id = pet_id.ok_or_else(|| "select requires a <PET_ID> argument".to_string())?;
+            Ok(Command::Select {
+                pet_id: id,
+                socket_path,
+                pet_dirs,
+                config_path,
+            })
+        }
+        SubcommandMode::Quit => Ok(Command::Quit { socket_path }),
+        SubcommandMode::Reload => Ok(Command::Reload { socket_path }),
         SubcommandMode::Daemon => Ok(Command::Run {
             pet_id,
             state,
@@ -398,6 +631,7 @@ where
             pixel_art,
             pet_dirs,
             socket_path,
+            config_path,
             wander,
             no_gaze,
             pin_status,
@@ -412,15 +646,18 @@ agy-pets — Native Linux desktop companion for Google Antigravity
 
 USAGE:
     agy-pets [daemon] [OPTIONS]
-    agy-pets emit [--socket <PATH>] [--no-auto-start]
-    agy-pets list [--verify] [--pet-dir <PATH>]...
+    agy-pets list [--verify] [--pet-dir <PATH>]... [--config <PATH>]
+    agy-pets select <PET_ID> [--socket <PATH>] [--pet-dir <PATH>]... [--config <PATH>]
+    agy-pets reload [--socket <PATH>]
+    agy-pets quit [--socket <PATH>]
+    agy-pets emit [--socket <PATH>] [--config <PATH>] [--no-auto-start]
     agy-pets --help
 
 DAEMON OPTIONS:
-    --pet <ID>         Select pet by ID (defaults to roxy-migurdia or first found)
+    --pet <ID>         Select pet by ID (defaults to config active_pet or roxy-migurdia)
     --state <STATE>    Initial animation state (idle, running-right, running-left,
                        waving, jumping, failed, waiting, running, review)
-    --scale <FACTOR>   Display scale factor between 0.25 and 4.0 (default: 1.0)
+    --scale <FACTOR>   Display scale factor between 0.25 and 4.0 (default: config or 1.0)
     --smooth           Use bilinear filtering instead of pixel-art nearest-neighbor
     --wander           Enable gentle idle wandering along the bottom of the screen
     --no-gaze          Disable 16-direction cursor gaze tracking on v2 spritesheets
@@ -428,14 +665,22 @@ DAEMON OPTIONS:
     --pin-dock         Keep the bottom floating dock always visible
     --pet-dir <PATH>   Override pet discovery directory (repeatable)
     --socket <PATH>    Override Unix domain socket path (default: ~/.cache/agy-pets/ipc.sock)
+    --config <PATH>    Override config.toml path (default: ~/.config/agy-pets/config.toml)
+
+SELECT / RELOAD / QUIT OPTIONS:
+    --socket <PATH>    Override Unix domain socket path
+    --pet-dir <PATH>   Override pet discovery directory when updating config offline
+    --config <PATH>    Override config.toml path when updating config offline
 
 EMIT OPTIONS:
     --socket <PATH>    Override Unix domain socket path
+    --config <PATH>    Override config.toml path
     --no-auto-start    Do not auto-start the daemon if it is not running
 
 LIST OPTIONS:
     --verify           Decode all discovered spritesheets and validate grids/frames
-    --pet-dir <PATH>   Override pet discovery directory (repeatable)"
+    --pet-dir <PATH>   Override pet discovery directory (repeatable)
+    --config <PATH>    Override config.toml path"
 }
 
 #[cfg(test)]
@@ -443,6 +688,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn to_args(items: &[&str]) -> std::vec::IntoIter<String> {
         items
@@ -452,6 +698,30 @@ mod tests {
             .into_iter()
     }
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agy-pets-main-test-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn write_stub_pet(base: &Path, id: &str, display_name: &str) {
+        let dir = base.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("spritesheet.webp"), b"stub").unwrap();
+        fs::write(
+            dir.join("pet.json"),
+            format!(r#"{{ "id": "{id}", "displayName": "{display_name}" }}"#),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn parses_default_daemon_and_flags() {
         assert_eq!(
@@ -459,10 +729,11 @@ mod tests {
             Command::Run {
                 pet_id: None,
                 state: AnimationState::Idle,
-                scale: 1.0,
-                pixel_art: true,
+                scale: None,
+                pixel_art: None,
                 pet_dirs: vec![],
                 socket_path: None,
+                config_path: None,
                 wander: false,
                 no_gaze: false,
                 pin_status: false,
@@ -488,15 +759,18 @@ mod tests {
                 "/tmp/pets",
                 "--socket",
                 "/tmp/agy.sock",
+                "--config",
+                "/tmp/agy.toml",
             ]))
             .unwrap(),
             Command::Run {
                 pet_id: Some("shaula".to_string()),
                 state: AnimationState::Waving,
-                scale: 1.25,
-                pixel_art: false,
+                scale: Some(1.25),
+                pixel_art: Some(false),
                 pet_dirs: vec![PathBuf::from("/tmp/pets")],
                 socket_path: Some(PathBuf::from("/tmp/agy.sock")),
+                config_path: Some(PathBuf::from("/tmp/agy.toml")),
                 wander: true,
                 no_gaze: true,
                 pin_status: true,
@@ -506,12 +780,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_list_emit_and_rejects_invalid_args() {
+    fn parses_list_emit_select_reload_quit_and_rejects_invalid_args() {
         assert_eq!(
-            parse_args(to_args(&["list", "--verify"])).unwrap(),
+            parse_args(to_args(&["list", "--verify", "--config", "/tmp/c.toml"])).unwrap(),
             Command::List {
                 verify: true,
                 pet_dirs: vec![],
+                config_path: Some(PathBuf::from("/tmp/c.toml")),
             }
         );
 
@@ -520,6 +795,7 @@ mod tests {
             Command::Emit {
                 socket_path: None,
                 no_auto_start: false,
+                config_path: None,
             }
         );
 
@@ -528,18 +804,108 @@ mod tests {
                 "emit",
                 "--socket",
                 "/tmp/test.sock",
+                "--config",
+                "/tmp/cfg.toml",
                 "--no-auto-start"
             ]))
             .unwrap(),
             Command::Emit {
                 socket_path: Some(PathBuf::from("/tmp/test.sock")),
                 no_auto_start: true,
+                config_path: Some(PathBuf::from("/tmp/cfg.toml")),
+            }
+        );
+
+        assert_eq!(
+            parse_args(to_args(&[
+                "select",
+                "--socket",
+                "/tmp/s.sock",
+                "--pet-dir",
+                "/tmp/pets",
+                "--config",
+                "/tmp/cfg.toml",
+                "emilia-pixel",
+            ]))
+            .unwrap(),
+            Command::Select {
+                pet_id: "emilia-pixel".to_string(),
+                socket_path: Some(PathBuf::from("/tmp/s.sock")),
+                pet_dirs: vec![PathBuf::from("/tmp/pets")],
+                config_path: Some(PathBuf::from("/tmp/cfg.toml")),
+            }
+        );
+
+        assert_eq!(
+            parse_args(to_args(&["quit", "--socket", "/tmp/s.sock"])).unwrap(),
+            Command::Quit {
+                socket_path: Some(PathBuf::from("/tmp/s.sock")),
+            }
+        );
+
+        assert_eq!(
+            parse_args(to_args(&["reload", "--socket", "/tmp/s.sock"])).unwrap(),
+            Command::Reload {
+                socket_path: Some(PathBuf::from("/tmp/s.sock")),
             }
         );
 
         assert!(parse_args(to_args(&["--scale", "0"])).is_err());
         assert!(parse_args(to_args(&["--state", "dancing"])).is_err());
         assert!(parse_args(to_args(&["emit", "--pet", "fern"])).is_err());
+        assert!(parse_args(to_args(&["select"])).is_err());
+        assert!(parse_args(to_args(&["select", "a", "b"])).is_err());
+        assert!(parse_args(to_args(&["quit", "extra"])).is_err());
+    }
+
+    #[test]
+    fn offline_select_updates_config_and_rejects_unknown_pet_and_quit_handles_stopped_daemon() {
+        let root = temp_dir("offline-cli");
+        let pets_dir = root.join("pets");
+        let cfg_path = root.join("config.toml");
+        let missing_sock = root.join("missing.sock");
+
+        write_stub_pet(&pets_dir, "roxy-migurdia", "洛琪希");
+        write_stub_pet(&pets_dir, "emilia-pixel", "Emilia");
+        write_stub_pet(&pets_dir, "shaula", "Shaula");
+
+        run_select(
+            "emilia-pixel".to_string(),
+            Some(missing_sock.clone()),
+            vec![pets_dir.clone()],
+            Some(cfg_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            load_config(Some(&cfg_path)).active_pet.as_deref(),
+            Some("emilia-pixel")
+        );
+
+        run_select(
+            "SHAULA".to_string(),
+            Some(missing_sock.clone()),
+            vec![pets_dir.clone()],
+            Some(cfg_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            load_config(Some(&cfg_path)).active_pet.as_deref(),
+            Some("shaula")
+        );
+
+        let err = run_select(
+            "unknown-pet".to_string(),
+            Some(missing_sock.clone()),
+            vec![pets_dir],
+            Some(cfg_path.clone()),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown pet 'unknown-pet'"));
+
+        // Quit when daemon is not running succeeds cleanly without error.
+        run_quit(Some(missing_sock)).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

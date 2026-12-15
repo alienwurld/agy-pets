@@ -18,23 +18,9 @@ pub struct PetEntry {
 }
 
 /// Collection of discovered pets ordered deterministically by ID.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PetRegistry {
     entries: Vec<PetEntry>,
-}
-
-/// Return the default pet discovery directories in priority order:
-/// 1. `~/.config/agy-pets/pets`
-/// 2. `~/.codex/pets`
-pub fn default_pet_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(config_dir) = dirs::config_dir() {
-        dirs.push(config_dir.join("agy-pets").join("pets"));
-    }
-    if let Some(home_dir) = dirs::home_dir() {
-        dirs.push(home_dir.join(".codex").join("pets"));
-    }
-    dirs
 }
 
 impl PetRegistry {

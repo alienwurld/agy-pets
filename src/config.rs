@@ -2,20 +2,103 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Environment variable overriding `auto_start_from_hooks`.
 pub const AUTO_START_ENV_VAR: &str = "AGY_PETS_AUTO_START";
+/// Environment variable overriding the `config.toml` file path.
+pub const CONFIG_ENV_VAR: &str = "AGY_PETS_CONFIG";
 
-/// Partial representation of `~/.config/agy-pets/config.toml` used prior to Milestone 4's full config writer.
+pub const DEFAULT_ACTIVE_PET: &str = "roxy-migurdia";
+pub const MIN_SCALE: f64 = 0.25;
+pub const MAX_SCALE: f64 = 4.0;
+
+/// Saved window top-left position in X11 root screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Full configuration schema persisted in `~/.config/agy-pets/config.toml`.
 /// Unknown keys are ignored gracefully so future schema additions stay forward-compatible.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct PartialConfig {
-    pub auto_start_from_hooks: Option<bool>,
-    pub auto_hide_status_when_idle: Option<bool>,
-    pub auto_hide_dock: Option<bool>,
-    pub cursor_gaze: Option<bool>,
-    pub idle_wander: Option<bool>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub active_pet: Option<String>,
+    pub scale: f64,
+    pub pixel_art_filtering: bool,
+    pub position: Option<WindowPosition>,
+    pub always_on_top: bool,
+    pub auto_hide_status_when_idle: bool,
+    pub auto_hide_dock: bool,
+    pub cursor_gaze: bool,
+    pub idle_wander: bool,
+    pub auto_start_from_hooks: bool,
+    pub pet_dirs: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            active_pet: Some(DEFAULT_ACTIVE_PET.to_string()),
+            scale: 1.0,
+            pixel_art_filtering: true,
+            position: None,
+            always_on_top: true,
+            auto_hide_status_when_idle: true,
+            auto_hide_dock: true,
+            cursor_gaze: true,
+            idle_wander: false,
+            auto_start_from_hooks: true,
+            pet_dirs: vec![
+                "~/.config/agy-pets/pets".to_string(),
+                "~/.codex/pets".to_string(),
+            ],
+        }
+    }
+}
+
+impl AppConfig {
+    /// Return a normalized copy with clamped finite scale and trimmed `active_pet`.
+    pub fn sanitized(mut self) -> Self {
+        self.scale = sanitize_scale(self.scale);
+        self.active_pet = self
+            .active_pet
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self
+    }
+
+    /// Resolve configured pet discovery directories (expanding leading `~/`),
+    /// falling back to the standard `[~/.config/agy-pets/pets, ~/.codex/pets]` list if empty.
+    pub fn resolved_pet_dirs(&self) -> Vec<PathBuf> {
+        let configured: Vec<PathBuf> = self
+            .pet_dirs
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
+            .collect();
+
+        if !configured.is_empty() {
+            return configured;
+        }
+
+        fallback_pet_dirs()
+    }
+
+    /// Extract UI behavior preferences from this configuration.
+    pub fn ui_preferences(&self) -> UiPreferences {
+        UiPreferences {
+            auto_hide_status_when_idle: self.auto_hide_status_when_idle,
+            auto_hide_dock: self.auto_hide_dock,
+            cursor_gaze: self.cursor_gaze,
+            idle_wander: self.idle_wander,
+        }
+    }
 }
 
 /// UI behavior preferences loaded from `~/.config/agy-pets/config.toml`.
@@ -38,40 +121,162 @@ impl Default for UiPreferences {
     }
 }
 
+/// Clamp scale into `[MIN_SCALE, MAX_SCALE]`, defaulting non-finite values to `1.0`.
+pub fn sanitize_scale(scale: f64) -> f64 {
+    if !scale.is_finite() {
+        1.0
+    } else {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    }
+}
+
+/// Expand leading `~` or `~/...` against `dirs::home_dir()`.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn fallback_pet_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(config_dir) = dirs::config_dir() {
+        dirs.push(config_dir.join("agy-pets").join("pets"));
+    }
+    if let Some(home_dir) = dirs::home_dir() {
+        dirs.push(home_dir.join(".codex").join("pets"));
+    }
+    dirs
+}
+
 /// Return the default configuration file path (`~/.config/agy-pets/config.toml`).
 pub fn default_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("agy-pets").join("config.toml"))
 }
 
-fn read_partial_config(config_path_override: Option<&Path>) -> Option<PartialConfig> {
-    let owned_default;
-    let path = match config_path_override {
-        Some(path) => path,
-        None => {
-            owned_default = default_config_path()?;
-            &owned_default
+/// Resolve the config file path from an explicit override, `AGY_PETS_CONFIG`, or the default path.
+pub fn resolve_config_path(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return Some(path.to_path_buf());
+    }
+
+    if let Ok(env_path) = env::var(CONFIG_ENV_VAR) {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde(trimmed));
+        }
+    }
+
+    default_config_path()
+}
+
+/// Load `AppConfig` from disk, falling back cleanly to defaults if missing or invalid TOML.
+/// Never overwrites a corrupt configuration file.
+pub fn load_config(path_override: Option<&Path>) -> AppConfig {
+    let Some(path) = resolve_config_path(path_override) else {
+        return AppConfig::default();
+    };
+
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return AppConfig::default(),
+        Err(err) => {
+            eprintln!("warning: failed to read config {}: {err}", path.display());
+            return AppConfig::default();
         }
     };
 
-    let text = fs::read_to_string(path).ok()?;
-    toml::from_str::<PartialConfig>(&text).ok()
+    match toml::from_str::<AppConfig>(&text) {
+        Ok(cfg) => cfg.sanitized(),
+        Err(err) => {
+            eprintln!(
+                "warning: invalid TOML in {} ({err}); using defaults without overwriting file",
+                path.display()
+            );
+            AppConfig::default()
+        }
+    }
+}
+
+/// Load `AppConfig` from disk if present, or auto-create it with defaults on first run.
+pub fn load_or_create_config(path_override: Option<&Path>) -> (Option<PathBuf>, AppConfig) {
+    let Some(path) = resolve_config_path(path_override) else {
+        return (None, AppConfig::default());
+    };
+
+    if path.symlink_metadata().is_ok() {
+        let cfg = load_config(Some(&path));
+        return (Some(path), cfg);
+    }
+
+    let cfg = AppConfig::default();
+    if let Err(err) = save_config(&cfg, Some(&path)) {
+        eprintln!(
+            "warning: failed to create initial config {}: {err}",
+            path.display()
+        );
+    }
+    (Some(path), cfg)
+}
+
+/// Atomically persist `AppConfig` as pretty TOML so concurrent hook readers never see partial files.
+pub fn save_config(cfg: &AppConfig, path_override: Option<&Path>) -> Result<PathBuf, String> {
+    let target = resolve_config_path(path_override)
+        .ok_or_else(|| "cannot resolve config directory for config.toml".to_string())?;
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "failed to create config directory {}: {e}",
+            parent.display()
+        )
+    })?;
+
+    let sanitized = cfg.clone().sanitized();
+    let mut serialized = toml::to_string_pretty(&sanitized)
+        .map_err(|e| format!("failed to serialize config.toml: {e}"))?;
+    if !serialized.ends_with('\n') {
+        serialized.push('\n');
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    if let Err(err) = fs::write(&tmp_path, serialized.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temporary config {}: {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace config {}: {err}",
+            target.display()
+        ));
+    }
+
+    Ok(target)
 }
 
 /// Load UI behavior preferences from `~/.config/agy-pets/config.toml`, falling back cleanly to defaults.
 pub fn load_ui_preferences(config_path_override: Option<&Path>) -> UiPreferences {
-    let defaults = UiPreferences::default();
-    let Some(cfg) = read_partial_config(config_path_override) else {
-        return defaults;
-    };
-
-    UiPreferences {
-        auto_hide_status_when_idle: cfg
-            .auto_hide_status_when_idle
-            .unwrap_or(defaults.auto_hide_status_when_idle),
-        auto_hide_dock: cfg.auto_hide_dock.unwrap_or(defaults.auto_hide_dock),
-        cursor_gaze: cfg.cursor_gaze.unwrap_or(defaults.cursor_gaze),
-        idle_wander: cfg.idle_wander.unwrap_or(defaults.idle_wander),
-    }
+    load_config(config_path_override).ui_preferences()
 }
 
 /// Check whether hooks may auto-start the companion daemon when it is not yet running.
@@ -82,9 +287,7 @@ pub fn auto_start_from_hooks(config_path_override: Option<&Path>) -> bool {
         }
     }
 
-    read_partial_config(config_path_override)
-        .and_then(|cfg| cfg.auto_start_from_hooks)
-        .unwrap_or(true)
+    load_config(config_path_override).auto_start_from_hooks
 }
 
 fn parse_bool_flag(raw: &str) -> Option<bool> {
@@ -182,5 +385,122 @@ unknown_future_flag = 123
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn full_config_save_and_load_round_trip_and_inline_position() {
+        let root = temp_dir("roundtrip");
+        let cfg_path = root.join("nested").join("config.toml");
+
+        let cfg = AppConfig {
+            active_pet: Some("  emilia-pixel ".to_string()),
+            scale: 1.25,
+            pixel_art_filtering: false,
+            position: Some(WindowPosition { x: 1600, y: 780 }),
+            always_on_top: false,
+            auto_hide_status_when_idle: false,
+            auto_hide_dock: false,
+            cursor_gaze: false,
+            idle_wander: true,
+            auto_start_from_hooks: false,
+            pet_dirs: vec!["~/my-pets".to_string(), "/opt/pets".to_string()],
+        };
+
+        let saved_path = save_config(&cfg, Some(&cfg_path)).unwrap();
+        assert_eq!(saved_path, cfg_path);
+        assert!(cfg_path.is_file());
+
+        let loaded = load_config(Some(&cfg_path));
+        assert_eq!(loaded.active_pet.as_deref(), Some("emilia-pixel"));
+        assert_eq!(loaded.scale, 1.25);
+        assert!(!loaded.pixel_art_filtering);
+        assert_eq!(loaded.position, Some(WindowPosition { x: 1600, y: 780 }));
+        assert!(!loaded.always_on_top);
+        assert!(!loaded.auto_hide_status_when_idle);
+        assert!(!loaded.auto_hide_dock);
+        assert!(!loaded.cursor_gaze);
+        assert!(loaded.idle_wander);
+        assert!(!loaded.auto_start_from_hooks);
+        assert_eq!(loaded.pet_dirs, vec!["~/my-pets", "/opt/pets"]);
+
+        // Also accept inline TOML table syntax as documented in architecture-and-build-plan.md.
+        fs::write(
+            &cfg_path,
+            r#"
+active_pet = "shaula"
+scale = 10.0
+position = { x = 1600, y = 780 }
+"#,
+        )
+        .unwrap();
+        let inline_loaded = load_config(Some(&cfg_path));
+        assert_eq!(inline_loaded.active_pet.as_deref(), Some("shaula"));
+        assert_eq!(inline_loaded.scale, MAX_SCALE);
+        assert_eq!(
+            inline_loaded.position,
+            Some(WindowPosition { x: 1600, y: 780 })
+        );
+        assert!(inline_loaded.always_on_top);
+        assert!(inline_loaded.auto_start_from_hooks);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_or_create_creates_default_file_and_preserves_corrupt_file() {
+        let root = temp_dir("load-or-create");
+        let cfg_path = root.join("config.toml");
+
+        assert!(!cfg_path.exists());
+        let (resolved, created) = load_or_create_config(Some(&cfg_path));
+        assert_eq!(resolved.as_deref(), Some(cfg_path.as_path()));
+        assert_eq!(created, AppConfig::default());
+        assert!(cfg_path.is_file());
+
+        // Corrupt the file and verify load_or_create_config does not overwrite it.
+        let corrupt = "active_pet = [broken";
+        fs::write(&cfg_path, corrupt).unwrap();
+        let (_, fallback) = load_or_create_config(Some(&cfg_path));
+        assert_eq!(fallback, AppConfig::default());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitizes_scale_expands_tilde_and_resolves_pet_dirs() {
+        assert_eq!(sanitize_scale(0.1), MIN_SCALE);
+        assert_eq!(sanitize_scale(9.0), MAX_SCALE);
+        assert_eq!(sanitize_scale(f64::NAN), 1.0);
+        assert_eq!(sanitize_scale(f64::INFINITY), 1.0);
+        assert_eq!(sanitize_scale(0.75), 0.75);
+
+        let home = dirs::home_dir();
+        if let Some(home_dir) = &home {
+            assert_eq!(expand_tilde("~"), *home_dir);
+            assert_eq!(expand_tilde("~/.codex/pets"), home_dir.join(".codex/pets"));
+        }
+        assert_eq!(expand_tilde("/tmp/custom-pets"), PathBuf::from("/tmp/custom-pets"));
+
+        let mut cfg = AppConfig {
+            active_pet: Some("   ".to_string()),
+            scale: -2.0,
+            pet_dirs: vec!["  ".to_string()],
+            ..AppConfig::default()
+        };
+        let sanitized = cfg.clone().sanitized();
+        assert_eq!(sanitized.active_pet, None);
+        assert_eq!(sanitized.scale, MIN_SCALE);
+
+        // Empty configured pet_dirs falls back to default directories.
+        assert_eq!(cfg.resolved_pet_dirs(), fallback_pet_dirs());
+
+        cfg.pet_dirs = vec!["~/.codex/pets".to_string(), "/opt/pets".to_string()];
+        let resolved = cfg.resolved_pet_dirs();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[1], PathBuf::from("/opt/pets"));
+        if let Some(home_dir) = home {
+            assert_eq!(resolved[0], home_dir.join(".codex/pets"));
+        }
     }
 }

@@ -72,6 +72,58 @@ pub fn horizontal_wander_bounds(area: ScreenRect, win_w: i32, margin: i32) -> (i
     (min_x, max_x)
 }
 
+/// Clamp `(x, y)` inside `area` (respecting `edge_margin`) and snap to any edge within `snap_threshold`.
+pub fn snap_window_to_workarea_edges(
+    x: i32,
+    y: i32,
+    win_w: i32,
+    win_h: i32,
+    area: ScreenRect,
+    snap_threshold: i32,
+    edge_margin: i32,
+) -> (i32, i32) {
+    let safe_margin = edge_margin.max(0);
+    let (min_x, max_x) = horizontal_wander_bounds(area, win_w, safe_margin);
+    let min_y = area.y + safe_margin;
+    let max_y = (area.y + area.height - win_h - safe_margin).max(min_y);
+
+    let mut cx = x.clamp(min_x, max_x);
+    let mut cy = y.clamp(min_y, max_y);
+
+    if snap_threshold > 0 {
+        if (cx - min_x).abs() <= snap_threshold {
+            cx = min_x;
+        } else if (max_x - cx).abs() <= snap_threshold {
+            cx = max_x;
+        }
+
+        if (cy - min_y).abs() <= snap_threshold {
+            cy = min_y;
+        } else if (max_y - cy).abs() <= snap_threshold {
+            cy = max_y;
+        }
+    }
+
+    (cx, cy)
+}
+
+/// Reposition a resized window so its horizontal center and bottom edge remain anchored,
+/// optionally clamping to `area` with `margin`.
+pub fn anchor_resized_window(
+    old_rect: ScreenRect,
+    new_w: i32,
+    new_h: i32,
+    area: Option<ScreenRect>,
+    margin: i32,
+) -> (i32, i32) {
+    let nx = old_rect.x + (old_rect.width - new_w) / 2;
+    let ny = old_rect.y + (old_rect.height - new_h);
+    match area {
+        Some(rect) => clamp_window_to_workarea(nx, ny, new_w, new_h, rect, margin),
+        None => (nx, ny),
+    }
+}
+
 /// Focus the Antigravity desktop window via `wmctrl`, returning `true` if activated.
 pub fn focus_antigravity_window() -> bool {
     let output = match Command::new("wmctrl").arg("-lx").output() {
@@ -192,5 +244,84 @@ mod tests {
 
         let none_present = "0x05200007  0 firefox.Navigator host Mozilla Firefox\n";
         assert_eq!(parse_antigravity_window_id(none_present), None);
+    }
+
+    #[test]
+    fn snaps_window_to_edges_within_threshold_and_preserves_interior() {
+        let primary = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Bounds with margin=8 and 304x340 window: min_x=8, max_x=1608, min_y=8, max_y=732.
+        assert_eq!(
+            snap_window_to_workarea_edges(20, 22, 304, 340, primary, 16, 8),
+            (8, 8)
+        );
+        assert_eq!(
+            snap_window_to_workarea_edges(1595, 720, 304, 340, primary, 16, 8),
+            (1608, 732)
+        );
+        // Interior position stays unchanged.
+        assert_eq!(
+            snap_window_to_workarea_edges(800, 400, 304, 340, primary, 16, 8),
+            (800, 400)
+        );
+
+        // Multi-monitor negative/offset coordinates.
+        let left_monitor = ScreenRect {
+            x: -1920,
+            y: 120,
+            width: 1920,
+            height: 1080,
+        };
+        // min_x = -1912, max_x = -312, min_y = 128, max_y = 852
+        assert_eq!(
+            snap_window_to_workarea_edges(-1900, 845, 304, 340, left_monitor, 16, 8),
+            (-1912, 852)
+        );
+    }
+
+    #[test]
+    fn anchors_resized_window_by_bottom_center() {
+        let area = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Growing from 304x340 at (1500, 700) to 350x390 shifts left by 23 and up by 50.
+        assert_eq!(
+            anchor_resized_window(
+                ScreenRect {
+                    x: 1500,
+                    y: 700,
+                    width: 304,
+                    height: 340
+                },
+                350,
+                390,
+                Some(area),
+                8
+            ),
+            (1477, 650)
+        );
+        // Bottom-right corner stays clamped inside workarea.
+        assert_eq!(
+            anchor_resized_window(
+                ScreenRect {
+                    x: 1608,
+                    y: 732,
+                    width: 304,
+                    height: 340
+                },
+                380,
+                420,
+                Some(area),
+                8
+            ),
+            (1532, 652)
+        );
     }
 }

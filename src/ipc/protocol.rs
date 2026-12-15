@@ -17,7 +17,31 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 pub enum IpcMessage {
     HookEvent(HookEvent),
     SelectPet { pet_id: String },
+    ReloadPets,
     Quit,
+}
+
+/// Optional synchronous NDJSON reply returned by the daemon for control requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcReply {
+    pub ok: bool,
+    pub message: String,
+}
+
+impl IpcReply {
+    pub fn ok(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+        }
+    }
 }
 
 /// Return the default IPC socket path (`~/.cache/agy-pets/ipc.sock`).
@@ -58,13 +82,26 @@ pub fn decode_message(line: &str) -> Result<IpcMessage, String> {
         .map_err(|e| format!("failed to parse IPC message: {e}"))
 }
 
+/// Serialize an `IpcReply` into a single newline-delimited JSON line.
+pub fn encode_reply(reply: &IpcReply) -> Result<Vec<u8>, String> {
+    let mut bytes =
+        serde_json::to_vec(reply).map_err(|e| format!("failed to serialize IPC reply: {e}"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Deserialize a single JSON line into an `IpcReply`.
+pub fn decode_reply(line: &str) -> Result<IpcReply, String> {
+    serde_json::from_str::<IpcReply>(line).map_err(|e| format!("failed to parse IPC reply: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::events::HookEventKind;
 
     #[test]
-    fn round_trips_all_ipc_message_variants() {
+    fn round_trips_all_ipc_message_variants_and_replies() {
         let messages = vec![
             IpcMessage::HookEvent(HookEvent {
                 kind: HookEventKind::PreToolUse,
@@ -80,6 +117,7 @@ mod tests {
             IpcMessage::SelectPet {
                 pet_id: "roxy-migurdia".to_string(),
             },
+            IpcMessage::ReloadPets,
             IpcMessage::Quit,
         ];
 
@@ -89,6 +127,17 @@ mod tests {
             let line = std::str::from_utf8(&encoded).unwrap().trim_end();
             let decoded = decode_message(line).unwrap();
             assert_eq!(decoded, msg);
+        }
+
+        for reply in [
+            IpcReply::ok("Switched pet to roxy-migurdia"),
+            IpcReply::err("unknown pet 'missing'"),
+        ] {
+            let encoded = encode_reply(&reply).unwrap();
+            assert!(encoded.ends_with(b"\n"));
+            let line = std::str::from_utf8(&encoded).unwrap().trim_end();
+            let decoded = decode_reply(line).unwrap();
+            assert_eq!(decoded, reply);
         }
     }
 }

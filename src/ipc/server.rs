@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use gtk::glib;
 
-use super::{decode_message, IpcMessage, MAX_LINE_BYTES};
+use super::{decode_message, encode_reply, IpcMessage, IpcReply, MAX_LINE_BYTES};
 
-type MessageHandler = Rc<dyn Fn(IpcMessage)>;
+type MessageHandler = Rc<dyn Fn(IpcMessage) -> Option<IpcReply>>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ReadStatus {
@@ -24,11 +24,24 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Bind `socket_path`, replace any stale dead socket file, and register accept/read callbacks
-    /// on the default GLib `MainContext` (zero background polling threads).
+    /// Bind `socket_path` and invoke `on_message` without sending replies back to clients.
+    #[cfg(test)]
     pub fn start<F>(socket_path: PathBuf, on_message: F) -> Result<Self, String>
     where
         F: Fn(IpcMessage) + 'static,
+    {
+        Self::start_with_reply(socket_path, move |msg| {
+            on_message(msg);
+            None
+        })
+    }
+
+    /// Bind `socket_path`, replace any stale dead socket file, and register accept/read callbacks
+    /// on the default GLib `MainContext` (zero background polling threads), optionally sending an
+    /// `IpcReply` line back to the client when `on_message` returns `Some(reply)`.
+    pub fn start_with_reply<F>(socket_path: PathBuf, on_message: F) -> Result<Self, String>
+    where
+        F: Fn(IpcMessage) -> Option<IpcReply> + 'static,
     {
         if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
@@ -147,7 +160,7 @@ fn read_client_available(
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => {
-                flush_trailing_fragment(buf, handler);
+                flush_trailing_fragment(stream, buf, handler);
                 return ReadStatus::Finished;
             }
             Ok(n) => {
@@ -160,7 +173,7 @@ fn read_client_available(
                 }
 
                 buf.extend_from_slice(&chunk[..n]);
-                drain_complete_lines(buf, handler);
+                drain_complete_lines(stream, buf, handler);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return ReadStatus::NeedMore,
@@ -172,22 +185,22 @@ fn read_client_available(
     }
 }
 
-fn drain_complete_lines(buf: &mut Vec<u8>, handler: &MessageHandler) {
+fn drain_complete_lines(stream: &mut UnixStream, buf: &mut Vec<u8>, handler: &MessageHandler) {
     while let Some(newline_pos) = buf.iter().position(|&b| b == b'\n') {
         let line_bytes: Vec<u8> = buf.drain(..=newline_pos).collect();
         let raw_line = &line_bytes[..line_bytes.len() - 1];
-        dispatch_raw_line(raw_line, handler);
+        dispatch_raw_line(stream, raw_line, handler);
     }
 }
 
-fn flush_trailing_fragment(buf: &mut Vec<u8>, handler: &MessageHandler) {
+fn flush_trailing_fragment(stream: &mut UnixStream, buf: &mut Vec<u8>, handler: &MessageHandler) {
     if !buf.is_empty() {
         let trailing = std::mem::take(buf);
-        dispatch_raw_line(&trailing, handler);
+        dispatch_raw_line(stream, &trailing, handler);
     }
 }
 
-fn dispatch_raw_line(raw_line: &[u8], handler: &MessageHandler) {
+fn dispatch_raw_line(stream: &mut UnixStream, raw_line: &[u8], handler: &MessageHandler) {
     let Ok(text) = std::str::from_utf8(raw_line) else {
         eprintln!("warning: ignoring non-UTF8 IPC payload");
         return;
@@ -199,17 +212,48 @@ fn dispatch_raw_line(raw_line: &[u8], handler: &MessageHandler) {
     }
 
     match decode_message(trimmed) {
-        Ok(msg) => handler(msg),
+        Ok(msg) => {
+            if let Some(reply) = handler(msg) {
+                if let Ok(bytes) = encode_reply(&reply) {
+                    write_reply_best_effort(stream, &bytes);
+                }
+            }
+        }
         Err(err) => eprintln!("warning: {err}"),
     }
+}
+
+fn write_reply_best_effort(stream: &mut UnixStream, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => break,
+            Ok(n) => bytes = &bytes[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                break;
+            }
+            Err(err) => {
+                eprintln!("warning: failed to write IPC reply: {err}");
+                break;
+            }
+        }
+    }
+    let _ = stream.flush();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::client::{send_control_message, ControlError};
     use crate::state::{HookEvent, HookEventKind};
     use std::cell::RefCell;
-    use std::io::Write;
     use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -341,6 +385,99 @@ mod tests {
 
         drop(server);
         assert!(!sock_path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn control_client_receives_replies_and_handles_missing_daemon() {
+        let _guard = GLIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_dir("control-reply");
+        let sock_path = root.join("ipc.sock");
+
+        // Missing socket maps cleanly to DaemonUnavailable.
+        let missing_res = send_control_message(
+            &sock_path,
+            &IpcMessage::Quit,
+            Duration::from_millis(200),
+        );
+        assert!(matches!(missing_res, Err(ControlError::DaemonUnavailable(_))));
+
+        let main_loop = glib::MainLoop::new(None, false);
+        let loop_quit = main_loop.clone();
+        let server = IpcServer::start_with_reply(sock_path.clone(), move |msg| match msg {
+            IpcMessage::HookEvent(_) => None,
+            IpcMessage::SelectPet { pet_id } => {
+                if pet_id == "shaula" {
+                    Some(IpcReply::ok("Switched pet to shaula"))
+                } else {
+                    Some(IpcReply::err(format!("unknown pet '{pet_id}'")))
+                }
+            }
+            IpcMessage::ReloadPets => Some(IpcReply::ok("Reloaded 3 pets")),
+            IpcMessage::Quit => {
+                let l = loop_quit.clone();
+                glib::idle_add_local_once(move || l.quit());
+                Some(IpcReply::ok("Stopping agy-pets daemon"))
+            }
+        })
+        .unwrap();
+
+        let timeout_loop = main_loop.clone();
+        let timeout_id = glib::timeout_add_local_once(Duration::from_secs(3), move || {
+            timeout_loop.quit();
+        });
+
+        let client_sock = sock_path.clone();
+        let client_thread = thread::spawn(move || {
+            let r_hook = send_control_message(
+                &client_sock,
+                &sample_event("c-hook"),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(r_hook, None);
+
+            let r_ok = send_control_message(
+                &client_sock,
+                &IpcMessage::SelectPet {
+                    pet_id: "shaula".to_string(),
+                },
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(r_ok, Some(IpcReply::ok("Switched pet to shaula")));
+
+            let r_err = send_control_message(
+                &client_sock,
+                &IpcMessage::SelectPet {
+                    pet_id: "missing".to_string(),
+                },
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(r_err, Some(IpcReply::err("unknown pet 'missing'")));
+
+            let r_reload = send_control_message(
+                &client_sock,
+                &IpcMessage::ReloadPets,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(r_reload, Some(IpcReply::ok("Reloaded 3 pets")));
+
+            let r_quit = send_control_message(
+                &client_sock,
+                &IpcMessage::Quit,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(r_quit, Some(IpcReply::ok("Stopping agy-pets daemon")));
+        });
+
+        main_loop.run();
+        client_thread.join().unwrap();
+        timeout_id.remove();
+        drop(server);
         let _ = fs::remove_dir_all(&root);
     }
 }

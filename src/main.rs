@@ -528,26 +528,29 @@ mod tests {
                 .is_some_and(|cmd| cmd.contains("agy-pets")));
         }
 
-        for grouped_event in ["PreToolUse", "PostToolUse"] {
-            let groups = hook_entry
-                .get(grouped_event)
-                .and_then(|v| v.as_array())
-                .unwrap_or_else(|| panic!("missing grouped matcher array for {grouped_event}"));
-            assert!(!groups.is_empty());
-            assert_eq!(groups[0].get("matcher").and_then(|v| v.as_str()), Some("*"));
-            let handlers = groups[0]
-                .get("hooks")
-                .and_then(|v| v.as_array())
-                .unwrap();
-            assert!(!handlers.is_empty());
-            assert_eq!(
-                handlers[0].get("type").and_then(|v| v.as_str()),
-                Some("command")
-            );
-            assert!(handlers[0]
-                .get("command")
-                .and_then(|v| v.as_str())
-                .is_some_and(|cmd| cmd.contains("agy-pets")));
-        }
+        assert!(
+            hook_entry.get("PreToolUse").is_none(),
+            "PreToolUse must not be registered so agy-pets never interferes with permission prompts"
+        );
+
+        let groups = hook_entry
+            .get("PostToolUse")
+            .and_then(|v| v.as_array())
+            .expect("missing grouped matcher array for PostToolUse");
+        assert!(!groups.is_empty());
+        assert_eq!(groups[0].get("matcher").and_then(|v| v.as_str()), Some("*"));
+        let handlers = groups[0]
+            .get("hooks")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(!handlers.is_empty());
+        assert_eq!(
+            handlers[0].get("type").and_then(|v| v.as_str()),
+            Some("command")
+        );
+        assert!(handlers[0]
+            .get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(|cmd| cmd.contains("agy-pets")));
     }
 }

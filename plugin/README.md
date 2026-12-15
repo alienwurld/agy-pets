@@ -4,13 +4,14 @@ Connects Google Antigravity agent lifecycle hooks to the native Linux `agy-pets`
 
 ## Lifecycle Hooks
 
-`hooks.json` subscribes to five Antigravity events in strict observation mode (`{}` output, exit code `0`, never blocks or modifies tool permissions):
+`hooks.json` subscribes to four strictly observational Antigravity lifecycle hooks (`{}` output, exit code `0`):
 
 - `SessionStart` — Pet waves (`waving` → `idle`).
 - `PreInvocation` — Pet runs (`running`, `"Thinking..."`).
-- `PreToolUse` — Pet enters `review` for read/search tools or `running` for execution/edit tools.
-- `PostToolUse` — Plays `failed` briefly if a tool errored, otherwise updates the action status.
+- `PostToolUse` — Enters `review` for read/search tools, `running` for execution/edit tools, or plays `failed` briefly if a tool errored.
 - `Stop` — Plays `jumping` on completion, `failed` on error, or `waiting` on cancellation before returning to `idle`.
+
+`PreToolUse` is intentionally omitted so `agy-pets` never touches Antigravity's tool permission gate or interferes with user approval prompts.
 
 Hooks invoke the lightweight `agy-pets-emit` binary (zero GTK linkage, `<2 ms` overhead), falling back to `agy-pets emit` if needed.
 

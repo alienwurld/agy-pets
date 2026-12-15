@@ -131,14 +131,20 @@ impl StateMachine {
                         Some((now + POST_TOOL_ERROR_DURATION, AnimationState::Running));
                     session.subtitle = format_tool_error_subtitle(event.tool_name.as_deref());
                 } else {
-                    session.animation = AnimationState::Running;
                     session.revert_at = None;
                     if let Some(tool_name) = event.tool_name.as_deref() {
+                        session.animation = if is_review_tool(tool_name) {
+                            AnimationState::Review
+                        } else {
+                            AnimationState::Running
+                        };
                         session.subtitle = format_tool_subtitle(
                             tool_name,
                             event.tool_target.as_deref(),
                             ToolPhase::Post,
                         );
+                    } else {
+                        session.animation = AnimationState::Running;
                     }
                 }
             }
@@ -386,6 +392,15 @@ mod tests {
         let v = sm.apply_event(cmd_ev, t3);
         assert_eq!(v.animation, AnimationState::Running);
         assert_eq!(v.subtitle.as_deref(), Some("Running command"));
+
+        // PostToolUse(read_file, ok) -> Review ("Reading main.rs")
+        let t3b = t3 + Duration::from_millis(150);
+        let mut post_read = event(HookEventKind::PostToolUse, "c1");
+        post_read.tool_name = Some("read_file".to_string());
+        post_read.tool_target = Some("/repo/src/main.rs".to_string());
+        let v = sm.apply_event(post_read, t3b);
+        assert_eq!(v.animation, AnimationState::Review);
+        assert_eq!(v.subtitle.as_deref(), Some("Reading main.rs"));
 
         // PostToolUse(run_command, ok) -> Running ("Ran command")
         let t4 = t3 + Duration::from_millis(300);

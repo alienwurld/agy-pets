@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::pets::spritesheet::AnimationState;
 
-pub const WANDER_TICK_MS: u64 = 50;
+pub const WANDER_TICK_MS: u64 = 25;
 pub const WANDER_SPEED_PX_PER_SEC: f64 = 48.0;
 pub const WANDER_MIN_PAUSE: Duration = Duration::from_secs(8);
 pub const WANDER_MAX_PAUSE: Duration = Duration::from_secs(16);
@@ -267,7 +267,7 @@ mod tests {
         let mut cur_x = start.next_x.unwrap_or(1495);
         let mut cur_t = wake_at;
         let mut arrived = false;
-        for _ in 0..200 {
+        for _ in 0..400 {
             cur_t += Duration::from_millis(WANDER_TICK_MS);
             let step = wander.tick(
                 cur_t,

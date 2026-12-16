@@ -114,6 +114,7 @@ mod tests {
                 error: None,
                 termination_reason: None,
                 fully_idle: None,
+                awaiting_user_input: false,
             }),
             IpcMessage::SelectPet {
                 pet_id: "roxy-migurdia".to_string(),

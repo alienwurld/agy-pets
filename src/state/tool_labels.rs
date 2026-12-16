@@ -32,6 +32,14 @@ const REVIEW_TOOL_PREFIXES: &[&str] = &[
     "inspect_",
 ];
 
+/// Return `true` if `tool_name` prompts the user and waits mid-turn (`Waiting`).
+pub fn is_waiting_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "ask_question" | "notify_user" | "request_user_input"
+    )
+}
+
 /// Return `true` if `tool_name` is a read/search/review tool (row 8 `review`),
 /// or `false` for execution/edit tools (row 7 `running`).
 pub fn is_review_tool(tool_name: &str) -> bool {
@@ -87,8 +95,29 @@ pub fn format_tool_subtitle(tool_name: &str, target: Option<&str>, phase: ToolPh
             None => "Searching codebase".to_string(),
         },
         "invoke_subagent" | "swarm" | "run_workflow" => "Delegating to agent".to_string(),
+        "ask_question" | "request_user_input" => match phase {
+            ToolPhase::Pre => "Waiting for your answer".to_string(),
+            ToolPhase::Post => "Got your answer".to_string(),
+        },
+        "notify_user" => match phase {
+            ToolPhase::Pre => "Waiting for feedback".to_string(),
+            ToolPhase::Post => "Notified user".to_string(),
+        },
         _ => title_case_tool_name(tool_name),
     }
+}
+
+/// Detect quota, rate-limit, or capacity errors from hook error messages or termination reasons.
+pub fn is_quota_or_rate_limit(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && (lower.contains("quota")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("429")
+            || lower.contains("resource_exhausted")
+            || lower.contains("exhausted")
+            || lower.contains("capacity"))
 }
 
 /// Format a friendly subtitle when `PostToolUse` reports an error.
@@ -100,6 +129,30 @@ pub fn format_tool_error_subtitle(tool_name: Option<&str>) -> String {
         "Command failed".to_string()
     } else {
         "Tool failed".to_string()
+    }
+}
+
+/// Format a friendly subtitle when `PostToolUse` reports an error, highlighting quota errors.
+pub fn format_tool_error_subtitle_with_error(tool_name: Option<&str>, error: Option<&str>) -> String {
+    if error.is_some_and(is_quota_or_rate_limit) {
+        "Quota exceeded".to_string()
+    } else {
+        format_tool_error_subtitle(tool_name)
+    }
+}
+
+/// Format a friendly subtitle when `Stop` terminates due to an error, quota, or step limit.
+pub fn format_stop_error_subtitle(error: Option<&str>, reason: &str) -> String {
+    if error.is_some_and(is_quota_or_rate_limit) || is_quota_or_rate_limit(reason) {
+        "Quota exceeded".to_string()
+    } else if reason == "MAX_TOKEN_BUDGET_EXCEEDED" {
+        "Token limit reached".to_string()
+    } else if reason == "MAX_INVOCATIONS" || reason == "MAX_FORCED_INVOCATIONS" {
+        "Max steps reached".to_string()
+    } else if reason == "TERMINAL_CUSTOM_HOOK" {
+        "Stopped by hook".to_string()
+    } else {
+        "Error".to_string()
     }
 }
 
@@ -225,5 +278,42 @@ mod tests {
         );
         assert_eq!(format_tool_error_subtitle(Some("edit_file")), "Tool failed");
         assert_eq!(format_tool_error_subtitle(None), "Tool failed");
+        assert_eq!(
+            format_tool_error_subtitle_with_error(Some("run_command"), Some("HTTP 429 quota exceeded")),
+            "Quota exceeded"
+        );
+        assert_eq!(
+            format_stop_error_subtitle(Some("Resource exhausted"), "ERROR"),
+            "Quota exceeded"
+        );
+        assert_eq!(
+            format_stop_error_subtitle(None, "MAX_TOKEN_BUDGET_EXCEEDED"),
+            "Token limit reached"
+        );
+        assert_eq!(
+            format_stop_error_subtitle(None, "MAX_INVOCATIONS"),
+            "Max steps reached"
+        );
+        assert_eq!(
+            format_stop_error_subtitle(None, "TERMINAL_CUSTOM_HOOK"),
+            "Stopped by hook"
+        );
+    }
+
+    #[test]
+    fn classifies_waiting_tools_and_formats_waiting_subtitles() {
+        assert!(is_waiting_tool("ask_question"));
+        assert!(is_waiting_tool("notify_user"));
+        assert!(is_waiting_tool("request_user_input"));
+        assert!(!is_waiting_tool("run_command"));
+
+        assert_eq!(
+            format_tool_subtitle("ask_question", None, ToolPhase::Pre),
+            "Waiting for your answer"
+        );
+        assert_eq!(
+            format_tool_subtitle("notify_user", None, ToolPhase::Pre),
+            "Waiting for feedback"
+        );
     }
 }

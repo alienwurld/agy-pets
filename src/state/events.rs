@@ -53,6 +53,8 @@ pub struct HookEvent {
     pub termination_reason: Option<String>,
     #[serde(default)]
     pub fully_idle: Option<bool>,
+    #[serde(default)]
+    pub awaiting_user_input: bool,
 }
 
 impl HookEvent {

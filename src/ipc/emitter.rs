@@ -149,16 +149,20 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         .as_deref()
         .and_then(|s| compact_text(s, MAX_TEXT_CHARS));
 
-    let (tool_name, tool_target) = match raw.tool_call {
+    let (tool_name, tool_target, awaiting_user_input) = match raw.tool_call {
         Some(tc) => {
             let name = tc
                 .name
                 .as_deref()
                 .and_then(|s| compact_text(s, MAX_TEXT_CHARS));
             let target = tc.args.as_ref().and_then(extract_tool_target);
-            (name, target)
+            let awaiting = tc
+                .args
+                .as_ref()
+                .is_some_and(extract_awaiting_user_input);
+            (name, target, awaiting)
         }
-        None => (None, None),
+        None => (None, None, false),
     };
 
     let error = raw
@@ -182,6 +186,7 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         error,
         termination_reason,
         fully_idle: raw.fully_idle,
+        awaiting_user_input,
     })
 }
 
@@ -242,6 +247,29 @@ fn extract_tool_target(args: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_awaiting_user_input(args: &serde_json::Value) -> bool {
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    if obj
+        .get("RequestFeedback")
+        .or_else(|| obj.get("requestFeedback"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    obj.get("ArtifactMetadata")
+        .or_else(|| obj.get("artifactMetadata"))
+        .and_then(|m| m.as_object())
+        .and_then(|m| {
+            m.get("RequestFeedback")
+                .or_else(|| m.get("requestFeedback"))
+                .and_then(|v| v.as_bool())
+        })
+        == Some(true)
 }
 
 fn sanitize_path_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -432,7 +460,22 @@ mod tests {
             ev.tool_target.as_deref(),
             Some("/home/user/projects/agy-pets/src/lib.rs")
         );
+        assert!(!ev.awaiting_user_input);
         assert!(!ev.should_auto_start());
+
+        let feedback_post_tool = r#"{
+            "conversationId": "conv-1",
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": "/tmp/plan.md",
+                    "ArtifactMetadata": { "RequestFeedback": true, "UserFacing": true }
+                }
+            }
+        }"#;
+        let feedback_ev = parse_hook_payload(feedback_post_tool).unwrap();
+        assert!(feedback_ev.awaiting_user_input);
 
         let post_tool = r#"{
             "conversationId": "conv-1",

@@ -405,9 +405,15 @@ fn run_daemon(
             .ok_or_else(|| "no pets available".to_string())?
     };
 
-    let sheet = SpriteSheet::load(&pet.spritesheet_path)?;
     let scale = scale_override.unwrap_or(cfg.scale);
     let pixel_art = pixel_art_override.unwrap_or(cfg.pixel_art_filtering);
+    let layout = ui::canvas::UiLayout::compute(agy_pets::config::sanitize_scale(scale));
+    let sheet = SpriteSheet::load_scaled(
+        &pet.spritesheet_path,
+        layout.sprite_cell_w(),
+        layout.sprite_cell_h(),
+        pixel_art,
+    )?;
     let always_on_top = cfg.always_on_top;
     let initial_position = cfg.position;
     let prefs = cfg.ui_preferences();
@@ -965,10 +971,21 @@ mod tests {
                 .is_some_and(|cmd| cmd.contains("agy-pets")));
         }
 
-        assert!(
-            hook_entry.get("PreToolUse").is_none(),
-            "PreToolUse must not be registered so agy-pets never interferes with permission prompts"
-        );
+        let pre_tool_groups = hook_entry
+            .get("PreToolUse")
+            .and_then(|v| v.as_array())
+            .expect("missing narrow PreToolUse matcher array for waiting tools");
+        assert_eq!(pre_tool_groups.len(), 1);
+        let matcher = pre_tool_groups[0]
+            .get("matcher")
+            .and_then(|v| v.as_str())
+            .expect("PreToolUse group must specify narrow matcher");
+        assert_ne!(matcher, "*");
+        assert!(matcher.contains("ask_question"));
+        assert!(matcher.contains("notify_user"));
+        assert!(!matcher.contains("run_command"));
+        assert!(!matcher.contains("edit_file"));
+        assert!(!matcher.contains("write_file"));
 
         let groups = hook_entry
             .get("PostToolUse")

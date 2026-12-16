@@ -31,6 +31,8 @@ use crate::ui::quick_chat::{
 use crate::ui::wander::IdleWander;
 
 const DRAG_THRESHOLD_PX: f64 = 4.0;
+const DRAG_DIR_THRESHOLD_PX: f64 = 1.2;
+const DRAG_STILL_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_MARGIN_PX: i32 = 48;
 const EDGE_MARGIN_PX: i32 = 8;
 const SNAP_THRESHOLD_PX: i32 = 16;
@@ -41,12 +43,12 @@ const DOCK_HIDE_DELAY: Duration = Duration::from_millis(1500);
 const TRANSIENT_STATUS_DURATION: Duration = Duration::from_millis(3500);
 const QUICK_CHAT_AUTO_CLOSE_DELAY: Duration = Duration::from_millis(700);
 const CLICK_WAVE_DURATION: Duration = Duration::from_millis(1600);
-const CLICK_JUMP_DURATION: Duration = Duration::from_millis(1500);
 const SWITCH_GREET_DURATION: Duration = Duration::from_millis(1200);
 const POSITION_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(250);
-const GAZE_POLL_MS: u64 = 100;
-const FADE_TICK_MS: u64 = 33;
+const GAZE_ACTIVE_POLL_MS: u64 = 33;
+const GAZE_IDLE_POLL_MS: u64 = 100;
+const FADE_TICK_MS: u64 = 25;
 
 const PILL_FADE_IN_MS: f64 = 180.0;
 const PILL_FADE_OUT_MS: f64 = 260.0;
@@ -75,7 +77,70 @@ pub struct WindowOptions {
 #[derive(Copy, Clone, Debug)]
 struct PressGesture {
     start_root: (f64, f64),
+    start_win: (i32, i32),
     target: Option<HitTarget>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DragState {
+    start_root: (f64, f64),
+    start_win: (i32, i32),
+    last_root: (f64, f64),
+    last_move_at: Instant,
+    smoothed_dx: f64,
+    last_facing: AnimationState,
+}
+
+impl DragState {
+    fn new(
+        start_root: (f64, f64),
+        start_win: (i32, i32),
+        cur_root: (f64, f64),
+        now: Instant,
+    ) -> Self {
+        let initial_dx = cur_root.0 - start_root.0;
+        let smoothed_dx = initial_dx * 0.45;
+        let last_facing = if smoothed_dx < -DRAG_DIR_THRESHOLD_PX {
+            AnimationState::RunningLeft
+        } else {
+            AnimationState::RunningRight
+        };
+        Self {
+            start_root,
+            start_win,
+            last_root: cur_root,
+            last_move_at: now,
+            smoothed_dx,
+            last_facing,
+        }
+    }
+
+    fn update_motion(&mut self, cur_root: (f64, f64), now: Instant) {
+        let dx = cur_root.0 - self.last_root.0;
+        self.last_root = cur_root;
+        self.last_move_at = now;
+        self.smoothed_dx = self.smoothed_dx * 0.55 + dx * 0.45;
+        if self.smoothed_dx > DRAG_DIR_THRESHOLD_PX {
+            self.last_facing = AnimationState::RunningRight;
+        } else if self.smoothed_dx < -DRAG_DIR_THRESHOLD_PX {
+            self.last_facing = AnimationState::RunningLeft;
+        }
+    }
+
+    fn window_pos_for(&self, cur_root: (f64, f64)) -> (i32, i32) {
+        (
+            self.start_win.0 + (cur_root.0 - self.start_root.0).round() as i32,
+            self.start_win.1 + (cur_root.1 - self.start_root.1).round() as i32,
+        )
+    }
+
+    fn active_animation(&self, now: Instant) -> Option<AnimationState> {
+        if now.saturating_duration_since(self.last_move_at) < DRAG_STILL_TIMEOUT {
+            Some(self.last_facing)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -128,6 +193,7 @@ impl ActivePopover {
 
 struct CompanionRuntime {
     active_pet_id: String,
+    active_pet_sheet_path: PathBuf,
     pet_display_name: String,
     registry: PetRegistry,
     pet_dirs: Vec<PathBuf>,
@@ -151,7 +217,6 @@ struct CompanionRuntime {
     transient_status: Option<(String, String, Instant)>,
 
     click_reaction: Option<(AnimationState, Instant)>,
-    next_click_is_jump: bool,
 
     gaze_tracker: GazeTracker,
     active_gaze: Option<GazeDirection>,
@@ -169,14 +234,17 @@ struct CompanionRuntime {
     dock_hide_at: Option<Instant>,
 
     pill_hovered: bool,
+    sprite_hovered: bool,
     hovered_dock: Option<DockButton>,
     pressed_dock: Option<DockButton>,
     is_dragging: bool,
+    drag_state: Option<DragState>,
+    drag_idle_timer: Option<glib::SourceId>,
 
     win_x: i32,
     win_y: i32,
     shape_epoch: u64,
-    applied_input_shape: Option<(u64, AnimationState, bool, bool)>,
+    applied_input_shape: Option<(u64, bool, bool)>,
 
     context_menu: Option<gtk::Menu>,
     active_popover: Option<ActivePopover>,
@@ -195,13 +263,35 @@ struct CompanionRuntime {
     fade_timer: Option<glib::SourceId>,
     overlay_hide_timer: Option<glib::SourceId>,
     gaze_timer: Option<glib::SourceId>,
+    gaze_timer_fast: bool,
     wander_timer: Option<glib::SourceId>,
 
     debug: bool,
 }
 
 impl CompanionRuntime {
+    fn active_drag_animation(&self, now: Instant) -> Option<AnimationState> {
+        if self.is_dragging {
+            self.drag_state.as_ref().and_then(|d| d.active_animation(now))
+        } else {
+            None
+        }
+    }
+
+    fn is_hover_jump_eligible(&self, view: &PetViewState, now: Instant) -> bool {
+        !self.hidden
+            && view.is_idle
+            && self.sprite_hovered
+            && !self.is_dragging
+            && self.click_reaction.is_none_or(|(_, until)| now >= until)
+            && self.context_menu.is_none()
+            && self.active_popover.is_none()
+    }
+
     fn effective_animation(&self, view: &PetViewState, now: Instant) -> AnimationState {
+        if let Some(drag_anim) = self.active_drag_animation(now) {
+            return drag_anim;
+        }
         if !view.is_idle {
             return view.animation;
         }
@@ -210,12 +300,19 @@ impl CompanionRuntime {
                 return anim;
             }
         }
+        if self.is_hover_jump_eligible(view, now) {
+            return AnimationState::Jumping;
+        }
         if self.idle_wander_enabled {
             if let Some(walk_anim) = self.wander.animation() {
                 return walk_anim;
             }
         }
         view.animation
+    }
+
+    fn needs_fast_gaze_timer(&self) -> bool {
+        self.gaze_tracker.is_slewing()
     }
 
     fn effective_gaze(&self, view: &PetViewState, now: Instant) -> Option<GazeDirection> {
@@ -231,6 +328,7 @@ impl CompanionRuntime {
             && self.cursor_gaze_enabled
             && self.sheet.has_gaze()
             && view.is_idle
+            && !self.sprite_hovered
             && self.click_reaction.is_none_or(|(_, until)| now >= until)
             && !self.wander.is_walking()
             && !self.is_dragging
@@ -311,6 +409,7 @@ pub fn run_pet_window(
     window.set_skip_pager_hint(true);
     window.set_resizable(false);
     window.set_app_paintable(true);
+    window.set_size_request(layout.win_w, layout.win_h);
     window.set_default_size(layout.win_w, layout.win_h);
     window.style_context().add_class("agy-pet-window");
 
@@ -361,6 +460,7 @@ pub fn run_pet_window(
 
     let runtime = Rc::new(RefCell::new(CompanionRuntime {
         active_pet_id: pet.manifest.id.clone(),
+        active_pet_sheet_path: pet.spritesheet_path.clone(),
         pet_display_name: pet.manifest.display_name.clone(),
         registry: opts.registry,
         pet_dirs: opts.pet_dirs,
@@ -381,7 +481,6 @@ pub fn run_pet_window(
         frame: 0,
         transient_status: None,
         click_reaction: None,
-        next_click_is_jump: false,
         gaze_tracker: GazeTracker::new(),
         active_gaze: None,
         wander: IdleWander::new(now),
@@ -394,9 +493,12 @@ pub fn run_pet_window(
         pointer_inside: false,
         dock_hide_at: None,
         pill_hovered: false,
+        sprite_hovered: false,
         hovered_dock: None,
         pressed_dock: None,
         is_dragging: false,
+        drag_state: None,
+        drag_idle_timer: None,
         win_x: init_x,
         win_y: init_y,
         shape_epoch: 0,
@@ -416,6 +518,7 @@ pub fn run_pet_window(
         fade_timer: None,
         overlay_hide_timer: None,
         gaze_timer: None,
+        gaze_timer_fast: false,
         wander_timer: None,
         debug: is_debug_enabled(),
     }));
@@ -527,7 +630,7 @@ pub fn run_pet_window(
                 if mode == gdk::CrossingMode::Ungrab
                     || !event.state().contains(gdk::ModifierType::BUTTON1_MASK)
                 {
-                    rt.is_dragging = false;
+                    clear_drag_state(&mut rt);
                 }
                 rt.pointer_inside = true;
                 rt.dock_hide_at = None;
@@ -555,13 +658,14 @@ pub fn run_pet_window(
                 if event.mode() == gdk::CrossingMode::Ungrab
                     || !event.state().contains(gdk::ModifierType::BUTTON1_MASK)
                 {
-                    rt.is_dragging = false;
+                    clear_drag_state(&mut rt);
                 }
                 if rt.is_dragging {
                     return glib::Propagation::Proceed;
                 }
                 rt.pointer_inside = false;
                 rt.pill_hovered = false;
+                rt.sprite_hovered = false;
                 rt.hovered_dock = None;
                 if rt.auto_hide_dock {
                     rt.dock_hide_at = Some(now + DOCK_HIDE_DELAY);
@@ -614,6 +718,7 @@ pub fn run_pet_window(
                 return glib::Propagation::Proceed;
             }
             let (lx, ly) = event.position();
+            let start_win = win_press.position();
             let (target, changed_draw) = {
                 let mut rt = runtime_press.borrow_mut();
                 let target = rt
@@ -628,6 +733,7 @@ pub fn run_pet_window(
             };
             gesture_press.set(Some(PressGesture {
                 start_root: event.root(),
+                start_win,
                 target,
             }));
             if changed_draw {
@@ -644,9 +750,46 @@ pub fn run_pet_window(
         let area_motion = drawing_area.clone();
         drawing_area.connect_motion_notify_event(move |_, event| {
             let (lx, ly) = event.position();
+            let cur_root = event.root();
+            let now = Instant::now();
+
+            // Active client-side drag: move window smoothly and update walking animation.
+            let is_active_drag = runtime_motion.borrow().is_dragging;
+            if is_active_drag {
+                if !event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
+                    finish_drag(&runtime_motion, &win_motion, &area_motion);
+                    return glib::Propagation::Stop;
+                }
+                let (move_pos, anim_changed) = {
+                    let mut rt = runtime_motion.borrow_mut();
+                    let prev_anim = rt.active_drag_animation(now);
+                    if let Some(drag) = rt.drag_state.as_mut() {
+                        drag.update_motion(cur_root, now);
+                        let (nx, ny) = drag.window_pos_for(cur_root);
+                        rt.last_programmatic_move = Some((nx, ny));
+                        rt.win_x = nx;
+                        rt.win_y = ny;
+                        rt.user_drag_moved = true;
+                        rt.pending_position_save = true;
+                        let next_anim = rt.active_drag_animation(now);
+                        (Some((nx, ny)), prev_anim != next_anim)
+                    } else {
+                        (None, false)
+                    }
+                };
+                if let Some((nx, ny)) = move_pos {
+                    win_motion.move_(nx, ny);
+                }
+                schedule_drag_idle_timer(&runtime_motion, &win_motion, &area_motion);
+                if anim_changed {
+                    sync_runtime(&runtime_motion, &win_motion, &area_motion);
+                }
+                return glib::Propagation::Stop;
+            }
+
             let mut need_sync = false;
             let mut need_draw = false;
-            let mut begin_drag_at: Option<(i32, i32)> = None;
+            let mut begin_drag_move: Option<(i32, i32)> = None;
 
             if let Some(gesture) = gesture_motion.get() {
                 if !event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
@@ -656,47 +799,67 @@ pub fn run_pet_window(
                         need_draw = true;
                     }
                 } else {
-                    let (cur_x, cur_y) = event.root();
-                    let dist = (cur_x - gesture.start_root.0).hypot(cur_y - gesture.start_root.1);
+                    let dist =
+                        (cur_root.0 - gesture.start_root.0).hypot(cur_root.1 - gesture.start_root.1);
                     if dist >= DRAG_THRESHOLD_PX
                         && !matches!(gesture.target, Some(HitTarget::Dock(_)))
                     {
                         gesture_motion.set(None);
-                        let now = Instant::now();
+                        close_active_popover(&runtime_motion, &win_motion, &area_motion);
+                        let drag = DragState::new(gesture.start_root, gesture.start_win, cur_root, now);
+                        let (nx, ny) = drag.window_pos_for(cur_root);
                         {
                             let mut rt = runtime_motion.borrow_mut();
                             rt.is_dragging = true;
+                            rt.drag_state = Some(drag);
                             rt.pressed_dock = None;
                             rt.active_gaze = None;
                             rt.gaze_tracker.reset();
                             rt.wander.pause_and_reset(now);
+                            rt.last_programmatic_move = Some((nx, ny));
+                            rt.win_x = nx;
+                            rt.win_y = ny;
+                            rt.user_drag_moved = true;
+                            rt.pending_position_save = true;
                         }
-                        sync_runtime(&runtime_motion, &win_motion, &area_motion);
-                        begin_drag_at = Some((
-                            gesture.start_root.0.round() as i32,
-                            gesture.start_root.1.round() as i32,
-                        ));
+                        begin_drag_move = Some((nx, ny));
                     }
                 }
             }
 
-            if let Some((sx, sy)) = begin_drag_at {
-                win_motion.begin_move_drag(1, sx, sy, event.time());
+            if let Some((nx, ny)) = begin_drag_move {
+                win_motion.move_(nx, ny);
+                schedule_drag_idle_timer(&runtime_motion, &win_motion, &area_motion);
+                sync_runtime(&runtime_motion, &win_motion, &area_motion);
                 return glib::Propagation::Stop;
             }
 
             {
                 let mut rt = runtime_motion.borrow_mut();
-                if !event.state().contains(gdk::ModifierType::BUTTON1_MASK) && rt.is_dragging {
-                    rt.is_dragging = false;
-                    need_sync = true;
-                }
                 let was_inside = rt.pointer_inside;
                 let had_dock_hide = rt.dock_hide_at.is_some();
                 rt.pointer_inside = true;
                 rt.dock_hide_at = None;
-                let hover_changed = update_hover_state(&mut rt, lx, ly);
-                if !was_inside || had_dock_hide {
+                let (hover_changed, sprite_changed) = update_hover_state(&mut rt, lx, ly);
+
+                // Update gaze immediately on pointer motion for zero-latency responsiveness.
+                let view = rt.last_view.clone();
+                if rt.is_gaze_eligible(&view, now) {
+                    let anchor_local = rt.layout.gaze_anchor_local();
+                    let anchor = (
+                        rt.win_x as f64 + anchor_local.0,
+                        rt.win_y as f64 + anchor_local.1,
+                    );
+                    let pointer = (cur_root.0.round() as i32, cur_root.1.round() as i32);
+                    let next_gaze = rt.gaze_tracker.update(pointer, anchor, now);
+                    if next_gaze != rt.active_gaze {
+                        rt.active_gaze = next_gaze;
+                        need_sync = true;
+                        need_draw = true;
+                    }
+                }
+
+                if !was_inside || had_dock_hide || sprite_changed {
                     need_sync = true;
                 }
                 if hover_changed {
@@ -722,6 +885,12 @@ pub fn run_pet_window(
         drawing_area.connect_button_release_event(move |_, event| {
             if event.button() != 1 {
                 return glib::Propagation::Proceed;
+            }
+
+            if runtime_release.borrow().is_dragging {
+                gesture_release.set(None);
+                finish_drag(&runtime_release, &win_release, &area_release);
+                return glib::Propagation::Stop;
             }
 
             let Some(gesture) = gesture_release.take() else {
@@ -784,6 +953,20 @@ pub fn run_pet_window(
                 area_release.queue_draw();
             }
 
+            glib::Propagation::Proceed
+        });
+    }
+
+    {
+        let runtime_grab = Rc::clone(&runtime);
+        let gesture_grab = Rc::clone(&press_gesture);
+        let win_grab = window.clone();
+        let area_grab = drawing_area.clone();
+        drawing_area.connect_grab_broken_event(move |_, _| {
+            gesture_grab.set(None);
+            if runtime_grab.borrow().is_dragging {
+                finish_drag(&runtime_grab, &win_grab, &area_grab);
+            }
             glib::Propagation::Proceed
         });
     }
@@ -1431,16 +1614,25 @@ fn apply_menu_action(
             }
         }
         MenuAction::SetPixelArt(val) => {
-            let (cfg, path, has_popover) = {
+            let (sheet_path, cw, ch, cfg, path, has_popover) = {
                 let mut rt = runtime_rc.borrow_mut();
                 rt.pixel_art = val;
                 rt.config.pixel_art_filtering = val;
                 (
+                    rt.active_pet_sheet_path.clone(),
+                    rt.layout.sprite_cell_w(),
+                    rt.layout.sprite_cell_h(),
                     rt.config.clone(),
                     rt.config_path.clone(),
                     matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
                 )
             };
+            match SpriteSheet::load_scaled(&sheet_path, cw, ch, val) {
+                Ok(new_sheet) => {
+                    runtime_rc.borrow_mut().sheet = new_sheet;
+                }
+                Err(err) => eprintln!("warning: failed to reload spritesheet filtering: {err}"),
+            }
             persist_config(&cfg, path.as_deref());
             drawing_area.queue_draw();
             if has_popover {
@@ -1467,17 +1659,20 @@ fn switch_pet_live(
     drawing_area: &gtk::DrawingArea,
     requested_id: &str,
 ) -> Result<String, String> {
-    let pet = {
+    let (pet, cell_w, cell_h, pixel_art) = {
         let mut rt = runtime_rc.borrow_mut();
+        let cw = rt.layout.sprite_cell_w();
+        let ch = rt.layout.sprite_cell_h();
+        let pa = rt.pixel_art;
         if let Some(found) = rt.registry.select(Some(requested_id)) {
-            found.clone()
+            (found.clone(), cw, ch, pa)
         } else {
             let rediscovered = PetRegistry::discover(&rt.pet_dirs);
             if !rediscovered.is_empty() {
                 rt.registry = rediscovered;
             }
             if let Some(found) = rt.registry.select(Some(requested_id)) {
-                found.clone()
+                (found.clone(), cw, ch, pa)
             } else {
                 let available: Vec<&str> = rt
                     .registry
@@ -1493,7 +1688,7 @@ fn switch_pet_live(
         }
     };
 
-    let new_sheet = SpriteSheet::load(&pet.spritesheet_path)?;
+    let new_sheet = SpriteSheet::load_scaled(&pet.spritesheet_path, cell_w, cell_h, pixel_art)?;
     let now = Instant::now();
 
     let (was_hidden, has_popover, cfg_to_save, cfg_path) = {
@@ -1501,6 +1696,7 @@ fn switch_pet_live(
         // Dropping the previous SpriteSheet here immediately releases its Cairo ImageSurface.
         rt.sheet = new_sheet;
         rt.active_pet_id = pet.manifest.id.clone();
+        rt.active_pet_sheet_path = pet.spritesheet_path.clone();
         rt.pet_display_name = pet.manifest.display_name.clone();
         rt.frame = 0;
         rt.shape_epoch = rt.shape_epoch.wrapping_add(1);
@@ -1548,9 +1744,15 @@ fn reload_pets_live(
     window: &gtk::Window,
     drawing_area: &gtk::DrawingArea,
 ) -> Result<String, String> {
-    let (pet_dirs, active_id) = {
+    let (pet_dirs, active_id, cell_w, cell_h, pixel_art) = {
         let rt = runtime_rc.borrow();
-        (rt.pet_dirs.clone(), rt.active_pet_id.clone())
+        (
+            rt.pet_dirs.clone(),
+            rt.active_pet_id.clone(),
+            rt.layout.sprite_cell_w(),
+            rt.layout.sprite_cell_h(),
+            rt.pixel_art,
+        )
     };
 
     let new_registry = PetRegistry::discover(&pet_dirs);
@@ -1565,7 +1767,7 @@ fn reload_pets_live(
         .cloned()
         .ok_or_else(|| "no pets available after reload".to_string())?;
 
-    let new_sheet = SpriteSheet::load(&target.spritesheet_path)?;
+    let new_sheet = SpriteSheet::load_scaled(&target.spritesheet_path, cell_w, cell_h, pixel_art)?;
     let count = new_registry.len();
 
     let (has_popover, cfg_save) = {
@@ -1573,6 +1775,7 @@ fn reload_pets_live(
         rt.registry = new_registry;
         rt.sheet = new_sheet;
         rt.active_pet_id = target.manifest.id.clone();
+        rt.active_pet_sheet_path = target.spritesheet_path.clone();
         rt.pet_display_name = target.manifest.display_name.clone();
         rt.frame = 0;
         rt.shape_epoch = rt.shape_epoch.wrapping_add(1);
@@ -1618,7 +1821,7 @@ fn set_scale_live(
     let scale = agy_pets::config::sanitize_scale(new_scale);
     let new_layout = UiLayout::compute(scale);
 
-    let (nx, ny, has_popover, cfg_to_save, cfg_path) = {
+    let (sheet_path, pixel_art, nx, ny, has_popover, cfg_to_save, cfg_path) = {
         let mut rt = runtime_rc.borrow_mut();
         if let Some(timer) = rt.position_save_timer.take() {
             timer.remove();
@@ -1653,6 +1856,8 @@ fn set_scale_live(
         rt.config.position = Some(WindowPosition { x: nx, y: ny });
 
         (
+            rt.active_pet_sheet_path.clone(),
+            rt.pixel_art,
             nx,
             ny,
             matches!(rt.active_popover, Some(ActivePopover::Menu(_))),
@@ -1661,9 +1866,21 @@ fn set_scale_live(
         )
     };
 
+    if let Ok(new_sheet) = SpriteSheet::load_scaled(
+        &sheet_path,
+        new_layout.sprite_cell_w(),
+        new_layout.sprite_cell_h(),
+        pixel_art,
+    ) {
+        runtime_rc.borrow_mut().sheet = new_sheet;
+    }
+
     drawing_area.set_size_request(new_layout.win_w, new_layout.win_h);
+    window.set_size_request(new_layout.win_w, new_layout.win_h);
     window.set_default_size(new_layout.win_w, new_layout.win_h);
+    window.set_resizable(true);
     window.resize(new_layout.win_w, new_layout.win_h);
+    window.set_resizable(false);
     window.move_(nx, ny);
 
     persist_config(&cfg_to_save, cfg_path.as_deref());
@@ -1686,9 +1903,10 @@ fn hide_companion(
         rt.hidden = true;
         rt.pointer_inside = false;
         rt.pill_hovered = false;
+        rt.sprite_hovered = false;
         rt.hovered_dock = None;
         rt.pressed_dock = None;
-        rt.is_dragging = false;
+        clear_drag_state(&mut rt);
         rt.wander.pause_and_reset(Instant::now());
         rt.active_gaze = None;
         rt.gaze_tracker.reset();
@@ -1811,28 +2029,74 @@ fn persist_config(cfg: &AppConfig, path: Option<&std::path::Path>) {
     }
 }
 
-fn update_hover_state(rt: &mut CompanionRuntime, lx: f64, ly: f64) -> bool {
+fn clear_drag_state(rt: &mut CompanionRuntime) {
+    rt.is_dragging = false;
+    rt.drag_state = None;
+    if let Some(id) = rt.drag_idle_timer.take() {
+        id.remove();
+    }
+}
+
+fn schedule_drag_idle_timer(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+) {
+    let mut rt = runtime_rc.borrow_mut();
+    if let Some(old) = rt.drag_idle_timer.take() {
+        old.remove();
+    }
+    let rt_weak = Rc::downgrade(runtime_rc);
+    let win_timer = window.clone();
+    let area_timer = drawing_area.clone();
+    let id = glib::timeout_add_local_once(DRAG_STILL_TIMEOUT, move || {
+        let Some(runtime) = rt_weak.upgrade() else {
+            return;
+        };
+        let should_sync = {
+            let mut guard = runtime.borrow_mut();
+            guard.drag_idle_timer = None;
+            guard.is_dragging
+        };
+        if should_sync {
+            sync_runtime(&runtime, &win_timer, &area_timer);
+        }
+    });
+    rt.drag_idle_timer = Some(id);
+}
+
+fn finish_drag(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+) {
+    {
+        let mut rt = runtime_rc.borrow_mut();
+        clear_drag_state(&mut rt);
+    }
+    flush_position_save(runtime_rc, Some(window));
+    sync_runtime(runtime_rc, window, drawing_area);
+}
+
+fn update_hover_state(rt: &mut CompanionRuntime, lx: f64, ly: f64) -> (bool, bool) {
     let pill_hit = rt.pill_interactive() && rt.layout.pill.contains(lx, ly);
     let dock_hit = if rt.dock_interactive() {
         rt.layout.dock_button_at(lx, ly)
     } else {
         None
     };
+    let sprite_hit = rt.layout.sprite.contains(lx, ly) && !pill_hit && dock_hit.is_none();
 
-    let changed = rt.pill_hovered != pill_hit || rt.hovered_dock != dock_hit;
+    let visual_changed = rt.pill_hovered != pill_hit || rt.hovered_dock != dock_hit;
+    let sprite_changed = rt.sprite_hovered != sprite_hit;
     rt.pill_hovered = pill_hit;
+    rt.sprite_hovered = sprite_hit;
     rt.hovered_dock = dock_hit;
-    changed
+    (visual_changed, sprite_changed)
 }
 
 fn trigger_click_reaction(rt: &mut CompanionRuntime, now: Instant) {
-    let (anim, dur) = if rt.next_click_is_jump {
-        (AnimationState::Jumping, CLICK_JUMP_DURATION)
-    } else {
-        (AnimationState::Waving, CLICK_WAVE_DURATION)
-    };
-    rt.next_click_is_jump = !rt.next_click_is_jump;
-    start_reaction(rt, anim, dur, now);
+    start_reaction(rt, AnimationState::Waving, CLICK_WAVE_DURATION, now);
 }
 
 fn start_reaction(rt: &mut CompanionRuntime, anim: AnimationState, dur: Duration, now: Instant) {
@@ -1917,6 +2181,7 @@ fn sync_runtime(
             need_redraw = true;
         }
 
+        rt.state_machine.tick(now);
         let view = rt.state_machine.view_state();
         let was_idle = rt.last_view.is_idle;
         if view != rt.last_view {
@@ -1933,6 +2198,7 @@ fn sync_runtime(
 
         if rt.hidden {
             is_hidden = true;
+            clear_drag_state(&mut rt);
             if let Some(id) = rt.frame_timer.take() {
                 id.remove();
             }
@@ -1955,15 +2221,18 @@ fn sync_runtime(
                 id.remove();
             }
         } else {
-            // Update gaze eligibility and timer.
-            if rt.is_gaze_eligible(&view, now) {
-                if rt.gaze_timer.is_none() {
-                    schedule_gaze_timer(&mut rt, runtime_rc, window, drawing_area);
+            // Update gaze eligibility and lean adaptive timer cadence.
+            let gaze_eligible = rt.is_gaze_eligible(&view, now);
+            if gaze_eligible {
+                let want_fast = rt.needs_fast_gaze_timer();
+                if rt.gaze_timer.is_none() || rt.gaze_timer_fast != want_fast {
+                    schedule_gaze_timer(&mut rt, runtime_rc, window, drawing_area, want_fast);
                 }
             } else {
                 if let Some(id) = rt.gaze_timer.take() {
                     id.remove();
                 }
+                rt.gaze_timer_fast = false;
                 rt.gaze_tracker.reset();
                 if rt.active_gaze.take().is_some() {
                     need_redraw = true;
@@ -1997,8 +2266,19 @@ fn sync_runtime(
                         view.subtitle.as_deref().unwrap_or("")
                     );
                 }
+                let prev_anim = rt.current_animation;
                 rt.current_animation = effective_anim;
-                rt.frame = 0;
+                let switching_walk_dir = matches!(
+                    (prev_anim, effective_anim),
+                    (AnimationState::RunningLeft, AnimationState::RunningRight)
+                        | (AnimationState::RunningRight, AnimationState::RunningLeft)
+                );
+                if switching_walk_dir {
+                    let count = rt.sheet.frame_count(effective_anim).max(1);
+                    rt.frame %= count;
+                } else {
+                    rt.frame = 0;
+                }
                 need_redraw = true;
                 if showing_gaze {
                     if let Some(id) = rt.frame_timer.take() {
@@ -2047,7 +2327,9 @@ fn sync_runtime(
                 old_timer.remove();
             }
             if let Some((_, until)) = rt.click_reaction {
-                let delay = until.saturating_duration_since(now);
+                let delay = until
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(16));
                 let rt_weak = Rc::downgrade(runtime_rc);
                 let win_timer = window.clone();
                 let area_timer = drawing_area.clone();
@@ -2077,7 +2359,9 @@ fn sync_runtime(
                 .filter(|&t| t > now)
                 .min();
             if let Some(hide_at) = next_hide {
-                let delay = hide_at.saturating_duration_since(now);
+                let delay = hide_at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(16));
                 let rt_weak = Rc::downgrade(runtime_rc);
                 let win_timer = window.clone();
                 let area_timer = drawing_area.clone();
@@ -2098,7 +2382,9 @@ fn sync_runtime(
             old_timer.remove();
         }
         if let Some(deadline) = rt.state_machine.next_deadline() {
-            let delay = deadline.saturating_duration_since(now);
+            let delay = deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(16));
             let rt_weak = Rc::downgrade(runtime_rc);
             let win_timer = window.clone();
             let area_timer = drawing_area.clone();
@@ -2186,54 +2472,68 @@ fn schedule_gaze_timer(
     runtime_rc: &Rc<RefCell<CompanionRuntime>>,
     window: &gtk::Window,
     drawing_area: &gtk::DrawingArea,
+    fast: bool,
 ) {
     if let Some(id) = rt.gaze_timer.take() {
         id.remove();
     }
+    rt.gaze_timer_fast = fast;
 
     let rt_weak = Rc::downgrade(runtime_rc);
     let win_timer = window.clone();
     let area_timer = drawing_area.clone();
+    let poll_ms = if fast {
+        GAZE_ACTIVE_POLL_MS
+    } else {
+        GAZE_IDLE_POLL_MS
+    };
 
-    let id = glib::timeout_add_local(Duration::from_millis(GAZE_POLL_MS), move || {
+    let id = glib::timeout_add_local_once(Duration::from_millis(poll_ms), move || {
         let Some(runtime) = rt_weak.upgrade() else {
-            return glib::ControlFlow::Break;
+            return;
         };
-        let Some(pointer) = x11::pointer_root_position() else {
-            return glib::ControlFlow::Continue;
-        };
+        let pointer_opt = x11::pointer_root_position();
         let now = Instant::now();
-        let (changed, stop_timer) = {
+        let (gaze_changed, should_reschedule, want_fast) = {
             let mut guard = runtime.borrow_mut();
+            // Clear first so sync_runtime never removes an already-firing one-shot SourceId.
+            guard.gaze_timer = None;
             let view = guard.last_view.clone();
-            if !guard.is_gaze_eligible(&view, now) {
-                guard.gaze_timer = None;
-                let had_gaze = guard.active_gaze.take().is_some();
-                guard.gaze_tracker.reset();
-                (had_gaze, true)
-            } else {
-                let anchor_local = guard.layout.gaze_anchor_local();
-                let anchor = (
-                    guard.win_x as f64 + anchor_local.0,
-                    guard.win_y as f64 + anchor_local.1,
-                );
-                let next_gaze = guard.gaze_tracker.update(pointer, anchor, now);
-                if next_gaze != guard.active_gaze {
-                    guard.active_gaze = next_gaze;
-                    (true, false)
-                } else {
-                    (false, false)
+            let mut gaze_changed = false;
+
+            if guard.hidden || !guard.is_gaze_eligible(&view, now) {
+                if guard.active_gaze.take().is_some() {
+                    gaze_changed = true;
                 }
+                guard.gaze_tracker.reset();
+                guard.gaze_timer_fast = false;
+                (gaze_changed, false, false)
+            } else {
+                if let Some(pointer) = pointer_opt {
+                    let anchor_local = guard.layout.gaze_anchor_local();
+                    let anchor = (
+                        guard.win_x as f64 + anchor_local.0,
+                        guard.win_y as f64 + anchor_local.1,
+                    );
+                    let next_gaze = guard.gaze_tracker.update(pointer, anchor, now);
+                    if next_gaze != guard.active_gaze {
+                        guard.active_gaze = next_gaze;
+                        gaze_changed = true;
+                    }
+                }
+                let want_fast = guard.needs_fast_gaze_timer();
+                (gaze_changed, true, want_fast)
             }
         };
 
-        if changed {
+        if gaze_changed {
             sync_runtime(&runtime, &win_timer, &area_timer);
-        }
-        if stop_timer {
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
+            area_timer.queue_draw();
+        } else if should_reschedule {
+            let mut guard = runtime.borrow_mut();
+            if !guard.hidden && guard.gaze_timer.is_none() {
+                schedule_gaze_timer(&mut guard, &runtime, &win_timer, &area_timer, want_fast);
+            }
         }
     });
 
@@ -2304,6 +2604,10 @@ fn schedule_wander_timer(
     rt.wander_timer = Some(id);
 }
 
+fn input_shape_key(shape_epoch: u64, pill_active: bool, dock_active: bool) -> (u64, bool, bool) {
+    (shape_epoch, pill_active, dock_active)
+}
+
 fn apply_input_shape_if_needed(
     runtime_rc: &Rc<RefCell<CompanionRuntime>>,
     window: &gtk::Window,
@@ -2312,14 +2616,13 @@ fn apply_input_shape_if_needed(
         let mut rt = runtime_rc.borrow_mut();
         let pill_active = rt.pill_interactive();
         let dock_active = rt.dock_interactive();
-        let key = (rt.shape_epoch, rt.current_animation, pill_active, dock_active);
+        let key = input_shape_key(rt.shape_epoch, pill_active, dock_active);
         if rt.applied_input_shape == Some(key) {
             None
         } else {
             rt.applied_input_shape = Some(key);
             Some(build_input_region(
                 &rt.sheet,
-                rt.current_animation,
                 &rt.layout,
                 pill_active,
                 dock_active,
@@ -2372,17 +2675,20 @@ fn union_clamped_rect(region: &Region, rect: RectF, win_w: i32, win_h: i32) {
 
 fn build_input_region(
     sheet: &SpriteSheet,
-    state: AnimationState,
     layout: &UiLayout,
     pill_interactive: bool,
     dock_interactive: bool,
 ) -> Region {
     let region = Region::create();
-    for rect in sheet.hit_rects(state) {
-        let x0 = (layout.sprite.x + (rect.x as f64) * layout.scale).floor() as i32 - 1;
-        let y0 = (layout.sprite.y + (rect.y as f64) * layout.scale).floor() as i32 - 1;
-        let x1 = (layout.sprite.x + ((rect.x + rect.width) as f64) * layout.scale).ceil() as i32 + 1;
-        let y1 = (layout.sprite.y + ((rect.y + rect.height) as f64) * layout.scale).ceil() as i32 + 1;
+    for rect in sheet.stable_hit_rects() {
+        let x0 = (layout.sprite.x + (rect.x as f64) * layout.sprite_scale).floor() as i32 - 2;
+        let y0 = (layout.sprite.y + (rect.y as f64) * layout.sprite_scale).floor() as i32 - 2;
+        let x1 = (layout.sprite.x + ((rect.x + rect.width) as f64) * layout.sprite_scale).ceil()
+            as i32
+            + 2;
+        let y1 = (layout.sprite.y + ((rect.y + rect.height) as f64) * layout.sprite_scale).ceil()
+            as i32
+            + 2;
 
         let x = x0.clamp(0, layout.win_w);
         let y = y0.clamp(0, layout.win_h);
@@ -2404,4 +2710,37 @@ fn build_input_region(
     }
 
     region
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_state_picks_direction_and_pauses_when_held_still() {
+        let t0 = Instant::now();
+        let mut drag = DragState::new((100.0, 100.0), (500, 500), (105.0, 100.0), t0);
+        assert_eq!(drag.active_animation(t0), Some(AnimationState::RunningRight));
+        assert_eq!(drag.window_pos_for((120.0, 115.0)), (520, 515));
+
+        // Reversing direction smoothly switches to RunningLeft.
+        drag.update_motion((96.0, 100.0), t0 + Duration::from_millis(16));
+        assert_eq!(
+            drag.active_animation(t0 + Duration::from_millis(16)),
+            Some(AnimationState::RunningLeft)
+        );
+
+        // Holding mouse still past DRAG_STILL_TIMEOUT pauses walking animation.
+        assert_eq!(drag.active_animation(t0 + Duration::from_millis(16) + DRAG_STILL_TIMEOUT), None);
+    }
+
+    #[test]
+    fn input_shape_key_is_animation_invariant() {
+        let k1 = input_shape_key(1, false, false);
+        let k2 = input_shape_key(1, true, false);
+        let k3 = input_shape_key(2, false, false);
+        assert_eq!(k1, input_shape_key(1, false, false));
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+    }
 }

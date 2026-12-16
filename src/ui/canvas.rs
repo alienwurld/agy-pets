@@ -12,11 +12,17 @@ use crate::ui::gaze::GazeDirection;
 const OUTER_PAD_PX: f64 = 12.0;
 const PILL_MIN_WIDTH_PX: f64 = 280.0;
 const PILL_HEIGHT_PX: f64 = 54.0;
-const PILL_GAP_PX: f64 = 8.0;
+const PILL_GAP_PX: f64 = 10.0;
 const DOCK_WIDTH_PX: f64 = 138.0;
 const DOCK_HEIGHT_PX: f64 = 40.0;
 const DOCK_GAP_PX: f64 = 6.0;
 const DOCK_BRIDGE_OVERLAP_PX: f64 = 4.0;
+const SPRITE_MOTION_PAD_X: f64 = 8.0;
+
+/// Codex-matched display height (px) at user scale `1.0×`.
+pub const BASE_SPRITE_HEIGHT_PX: f64 = 120.0;
+/// Raw atlas-to-screen multiplier at user scale `1.0×`.
+pub const BASE_SPRITE_SCALE: f64 = BASE_SPRITE_HEIGHT_PX / (CELL_HEIGHT as f64);
 
 #[link(name = "pangocairo-1.0")]
 extern "C" {
@@ -77,6 +83,7 @@ pub struct UiLayout {
     pub win_w: i32,
     pub win_h: i32,
     pub scale: f64,
+    pub sprite_scale: f64,
     pub pill: RectF,
     pub sprite: RectF,
     pub dock: RectF,
@@ -85,10 +92,13 @@ pub struct UiLayout {
 
 impl UiLayout {
     pub fn compute(scale: f64) -> Self {
-        let sprite_w = ((CELL_WIDTH as f64) * scale).round().max(1.0);
-        let sprite_h = ((CELL_HEIGHT as f64) * scale).round().max(1.0);
+        let sprite_scale = scale * BASE_SPRITE_SCALE;
+        let sprite_w = ((CELL_WIDTH as f64) * sprite_scale).ceil().max(1.0);
+        let sprite_h = ((CELL_HEIGHT as f64) * sprite_scale).ceil().max(1.0);
         let pill_w = PILL_MIN_WIDTH_PX.max(sprite_w + 24.0);
-        let content_w = pill_w.max(sprite_w).max(DOCK_WIDTH_PX);
+        let content_w = pill_w
+            .max(sprite_w + SPRITE_MOTION_PAD_X * 2.0)
+            .max(DOCK_WIDTH_PX);
 
         let win_w = (content_w + OUTER_PAD_PX * 2.0).ceil() as i32;
         let win_h = (OUTER_PAD_PX
@@ -108,8 +118,8 @@ impl UiLayout {
             h: PILL_HEIGHT_PX,
         };
         let sprite = RectF {
-            x: (win_w_f - sprite_w) * 0.5,
-            y: pill.bottom() + PILL_GAP_PX,
+            x: ((win_w_f - sprite_w) * 0.5).round(),
+            y: (pill.bottom() + PILL_GAP_PX).round(),
             w: sprite_w,
             h: sprite_h,
         };
@@ -130,11 +140,22 @@ impl UiLayout {
             win_w,
             win_h,
             scale,
+            sprite_scale,
             pill,
             sprite,
             dock,
             dock_bridge,
         }
+    }
+
+    /// Exact integer cell width (px) for pre-scaled sprite surfaces.
+    pub fn sprite_cell_w(&self) -> u32 {
+        self.sprite.w.round().max(1.0) as u32
+    }
+
+    /// Exact integer cell height (px) for pre-scaled sprite surfaces.
+    pub fn sprite_cell_h(&self) -> u32 {
+        self.sprite.h.round().max(1.0) as u32
     }
 
     pub fn dock_button_rect(&self, button: DockButton) -> RectF {
@@ -321,24 +342,37 @@ fn draw_sprite(cr: &Context, model: &RenderModel<'_>) {
         }
     };
 
+    let cell_w = model.sheet.cell_width();
+    let cell_h = model.sheet.cell_height();
+    let target_w = model.layout.sprite_cell_w();
+    let target_h = model.layout.sprite_cell_h();
+    let exact_1to1 = cell_w == target_w && cell_h == target_h;
+
     let _ = cr.save();
-    cr.translate(model.layout.sprite.x, model.layout.sprite.y);
-    cr.scale(model.layout.scale, model.layout.scale);
-    cr.rectangle(0.0, 0.0, CELL_WIDTH as f64, CELL_HEIGHT as f64);
+    cr.translate(model.layout.sprite.x.round(), model.layout.sprite.y.round());
+    if !exact_1to1 {
+        cr.scale(
+            model.layout.sprite.w / (cell_w as f64),
+            model.layout.sprite.h / (cell_h as f64),
+        );
+    }
+
+    cr.rectangle(0.0, 0.0, cell_w as f64, cell_h as f64);
     cr.clip();
 
-    let offset_x = -((col * CELL_WIDTH) as f64);
-    let offset_y = -((row * CELL_HEIGHT) as f64);
+    let offset_x = -((col * cell_w) as f64);
+    let offset_y = -((row * cell_h) as f64);
     if cr
         .set_source_surface(model.sheet.surface(), offset_x, offset_y)
         .is_ok()
     {
         let source = cr.source();
-        source.set_filter(if model.pixel_art {
+        let filter = if exact_1to1 || (model.pixel_art && model.layout.sprite_scale >= 0.99) {
             Filter::Nearest
         } else {
             Filter::Good
-        });
+        };
+        source.set_filter(filter);
         source.set_extend(Extend::None);
         let _ = cr.paint();
     }
@@ -685,7 +719,11 @@ mod tests {
     fn layout_centers_components_and_hit_tests_cleanly() {
         let layout = UiLayout::compute(1.0);
         assert_eq!(layout.win_w, 304);
-        assert_eq!(layout.win_h, 340);
+        assert_eq!(layout.win_h, 254);
+        assert_eq!(layout.sprite.w, 111.0);
+        assert_eq!(layout.sprite.h, 120.0);
+        assert_eq!(layout.sprite.x.fract(), 0.0);
+        assert_eq!(layout.sprite.y.fract(), 0.0);
         assert!(layout.pill.bottom() < layout.sprite.y);
         assert!(layout.sprite.bottom() < layout.dock.y);
 
@@ -720,7 +758,7 @@ mod tests {
             Some(HitTarget::Dock(DockButton::Menu))
         );
         assert_eq!(
-            layout.hit_test(layout.sprite.x + 80.0, layout.sprite.y + 80.0, true, true),
+            layout.hit_test(layout.sprite.x + 55.0, layout.sprite.y + 60.0, true, true),
             Some(HitTarget::Sprite)
         );
     }
@@ -763,7 +801,7 @@ mod tests {
                     sheet: &sheet,
                     layout: &layout,
                     sprite_frame: SpriteRenderFrame::Gaze(GazeDirection::from_sector(2)),
-                    pixel_art: true,
+                    pixel_art: false,
                     pill_title: "洛琪希 — Complete milestone 3 with a very long title",
                     pill_subtitle: "Running command",
                     active_sessions: 2,

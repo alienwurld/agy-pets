@@ -6,12 +6,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::pets::spritesheet::AnimationState;
-use tool_labels::{format_tool_error_subtitle, format_tool_subtitle, is_review_tool, ToolPhase};
+use tool_labels::{
+    format_stop_error_subtitle, format_tool_error_subtitle_with_error, format_tool_subtitle,
+    is_review_tool, is_waiting_tool, ToolPhase,
+};
 
 pub const WAVING_DURATION: Duration = Duration::from_millis(2000);
 pub const POST_TOOL_ERROR_DURATION: Duration = Duration::from_millis(2500);
-pub const STOP_SUCCESS_DURATION: Duration = Duration::from_millis(2500);
-pub const STOP_ERROR_DURATION: Duration = Duration::from_millis(3000);
+pub const STOP_SUCCESS_DURATION: Duration = Duration::from_millis(4000);
+pub const STOP_ERROR_DURATION: Duration = Duration::from_millis(4500);
+pub const STOP_WAITING_DURATION: Duration = Duration::from_millis(5000);
 pub const STOP_CANCELED_DURATION: Duration = Duration::from_millis(2000);
 pub const STALE_SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_ACTIVITY_ENTRIES: usize = 30;
@@ -168,7 +172,9 @@ impl StateMachine {
                     session.active = true;
                     session.revert_at = None;
                     let tool_name = event.tool_name.as_deref().unwrap_or("");
-                    session.animation = if is_review_tool(tool_name) {
+                    session.animation = if is_waiting_tool(tool_name) {
+                        AnimationState::Waiting
+                    } else if is_review_tool(tool_name) {
                         AnimationState::Review
                     } else {
                         AnimationState::Running
@@ -191,8 +197,21 @@ impl StateMachine {
                         session.animation = AnimationState::Failed;
                         session.revert_at =
                             Some((now + POST_TOOL_ERROR_DURATION, AnimationState::Running));
-                        session.subtitle = format_tool_error_subtitle(event.tool_name.as_deref());
+                        session.subtitle = format_tool_error_subtitle_with_error(
+                            event.tool_name.as_deref(),
+                            event.error.as_deref(),
+                        );
                         (ActivityKind::Error, session.subtitle.clone())
+                    } else if event.awaiting_user_input {
+                        session.animation = AnimationState::Waiting;
+                        session.revert_at = None;
+                        session.subtitle = "Waiting for feedback".to_string();
+                        (ActivityKind::Tool, session.subtitle.clone())
+                    } else if event.tool_name.as_deref().is_some_and(is_waiting_tool) {
+                        session.animation = AnimationState::Running;
+                        session.revert_at = None;
+                        session.subtitle = "Thinking...".to_string();
+                        (ActivityKind::Thinking, session.subtitle.clone())
                     } else {
                         session.revert_at = None;
                         if let Some(tool_name) = event.tool_name.as_deref() {
@@ -220,17 +239,30 @@ impl StateMachine {
                         .unwrap_or("")
                         .trim()
                         .to_ascii_uppercase();
-                    let has_error = event
+                    let has_error_text = event
                         .error
                         .as_deref()
-                        .is_some_and(|err| !err.trim().is_empty())
-                        || reason == "ERROR"
-                        || reason == "MAX_TOKEN_BUDGET_EXCEEDED";
+                        .is_some_and(|err| !err.trim().is_empty());
+                    let is_error_reason = matches!(
+                        reason.as_str(),
+                        "ERROR"
+                            | "MAX_TOKEN_BUDGET_EXCEEDED"
+                            | "MAX_INVOCATIONS"
+                            | "MAX_FORCED_INVOCATIONS"
+                            | "TERMINAL_CUSTOM_HOOK"
+                    ) || reason.contains("ERROR")
+                        || reason.contains("FAIL")
+                        || reason.contains("QUOTA")
+                        || reason.contains("LIMIT")
+                        || reason.contains("EXCEEDED")
+                        || reason.contains("TIMEOUT")
+                        || reason.contains("EXHAUSTED");
 
-                    if has_error {
+                    if has_error_text || is_error_reason {
                         session.animation = AnimationState::Failed;
                         session.revert_at = Some((now + STOP_ERROR_DURATION, AnimationState::Idle));
-                        session.subtitle = "Error".to_string();
+                        session.subtitle =
+                            format_stop_error_subtitle(event.error.as_deref(), &reason);
                         (ActivityKind::Error, session.subtitle.clone())
                     } else if reason == "USER_CANCELED" {
                         session.animation = AnimationState::Waiting;
@@ -238,8 +270,20 @@ impl StateMachine {
                             Some((now + STOP_CANCELED_DURATION, AnimationState::Idle));
                         session.subtitle = "Stopped".to_string();
                         (ActivityKind::Stopped, session.subtitle.clone())
+                    } else if reason == "TERMINAL_STEP_TYPE" {
+                        session.animation = AnimationState::Waiting;
+                        session.revert_at =
+                            Some((now + STOP_WAITING_DURATION, AnimationState::Idle));
+                        session.subtitle = "Waiting for you".to_string();
+                        (ActivityKind::Stopped, session.subtitle.clone())
+                    } else if event.fully_idle == Some(false) {
+                        session.animation = AnimationState::Waiting;
+                        session.revert_at =
+                            Some((now + STOP_WAITING_DURATION, AnimationState::Idle));
+                        session.subtitle = "Waiting on tasks".to_string();
+                        (ActivityKind::Stopped, session.subtitle.clone())
                     } else {
-                        session.animation = AnimationState::Jumping;
+                        session.animation = AnimationState::Review;
                         session.revert_at =
                             Some((now + STOP_SUCCESS_DURATION, AnimationState::Idle));
                         session.subtitle = "Completed".to_string();
@@ -510,7 +554,7 @@ pub fn default_state_subtitle(state: AnimationState) -> &'static str {
         AnimationState::Idle => "Idle",
         AnimationState::RunningRight | AnimationState::RunningLeft => "Wandering",
         AnimationState::Waving => "Ready",
-        AnimationState::Jumping => "Completed",
+        AnimationState::Jumping => "Happy",
         AnimationState::Failed => "Error",
         AnimationState::Waiting => "Waiting",
         AnimationState::Running => "Thinking...",
@@ -543,6 +587,7 @@ mod tests {
             error: None,
             termination_reason: None,
             fully_idle: None,
+            awaiting_user_input: false,
         }
     }
 
@@ -629,13 +674,13 @@ mod tests {
         assert!(sm.tick(t5 + POST_TOOL_ERROR_DURATION));
         assert_eq!(sm.view_state().animation, AnimationState::Running);
 
-        // Stop(NO_TOOL_CALL) -> Jumping ("Completed") -> Idle after 2.5s
+        // Stop(NO_TOOL_CALL) -> Review ("Completed") -> Idle after STOP_SUCCESS_DURATION
         let t6 = t5 + Duration::from_secs(3);
         let mut stop_ok = event(HookEventKind::Stop, "c1");
         stop_ok.termination_reason = Some("NO_TOOL_CALL".to_string());
         stop_ok.error = Some(String::new());
         let v = sm.apply_event(stop_ok, t6);
-        assert_eq!(v.animation, AnimationState::Jumping);
+        assert_eq!(v.animation, AnimationState::Review);
         assert_eq!(v.subtitle.as_deref(), Some("Completed"));
         assert_eq!(v.active_sessions, 0);
 
@@ -655,11 +700,11 @@ mod tests {
         let v = sm.apply_event(stop_err, t0);
         assert_eq!(v.animation, AnimationState::Failed);
         assert_eq!(v.subtitle.as_deref(), Some("Error"));
-        assert!(!sm.tick(t0 + Duration::from_millis(2999)));
+        assert!(!sm.tick(t0 + STOP_ERROR_DURATION - Duration::from_millis(1)));
         assert!(sm.tick(t0 + STOP_ERROR_DURATION));
         assert_eq!(sm.view_state().animation, AnimationState::Idle);
 
-        let t1 = t0 + Duration::from_secs(5);
+        let t1 = t0 + Duration::from_secs(6);
         let mut stop_cancel = event(HookEventKind::Stop, "c-cancel");
         stop_cancel.termination_reason = Some("USER_CANCELED".to_string());
         stop_cancel.error = Some("".to_string());
@@ -668,6 +713,64 @@ mod tests {
         assert_eq!(v.subtitle.as_deref(), Some("Stopped"));
         assert!(sm.tick(t1 + STOP_CANCELED_DURATION));
         assert_eq!(sm.view_state().animation, AnimationState::Idle);
+    }
+
+    #[test]
+    fn waiting_tools_quota_errors_and_terminal_stop_states() {
+        let t0 = Instant::now();
+        let mut sm = StateMachine::new(AnimationState::Idle);
+
+        // PreToolUse(ask_question) -> Waiting ("Waiting for your answer")
+        let mut ask = event(HookEventKind::PreToolUse, "c1");
+        ask.tool_name = Some("ask_question".to_string());
+        let v = sm.apply_event(ask, t0);
+        assert_eq!(v.animation, AnimationState::Waiting);
+        assert_eq!(v.subtitle.as_deref(), Some("Waiting for your answer"));
+
+        // PostToolUse(ask_question) -> Running ("Thinking...")
+        let mut ask_done = event(HookEventKind::PostToolUse, "c1");
+        ask_done.tool_name = Some("ask_question".to_string());
+        let v = sm.apply_event(ask_done, t0 + Duration::from_secs(1));
+        assert_eq!(v.animation, AnimationState::Running);
+        assert_eq!(v.subtitle.as_deref(), Some("Thinking..."));
+
+        // PostToolUse(write_file, awaiting_user_input=true) -> Waiting ("Waiting for feedback")
+        let mut plan_feedback = event(HookEventKind::PostToolUse, "c1");
+        plan_feedback.tool_name = Some("write_file".to_string());
+        plan_feedback.awaiting_user_input = true;
+        let v = sm.apply_event(plan_feedback, t0 + Duration::from_secs(2));
+        assert_eq!(v.animation, AnimationState::Waiting);
+        assert_eq!(v.subtitle.as_deref(), Some("Waiting for feedback"));
+
+        // Stop with quota error -> Failed ("Quota exceeded")
+        let mut stop_quota = event(HookEventKind::Stop, "c1");
+        stop_quota.termination_reason = Some("ERROR".to_string());
+        stop_quota.error = Some("Quota exhausted (HTTP 429)".to_string());
+        let v = sm.apply_event(stop_quota, t0 + Duration::from_secs(3));
+        assert_eq!(v.animation, AnimationState::Failed);
+        assert_eq!(v.subtitle.as_deref(), Some("Quota exceeded"));
+
+        // Stop with MAX_INVOCATIONS -> Failed ("Max steps reached")
+        let mut stop_steps = event(HookEventKind::Stop, "c1");
+        stop_steps.termination_reason = Some("MAX_INVOCATIONS".to_string());
+        let v = sm.apply_event(stop_steps, t0 + Duration::from_secs(4));
+        assert_eq!(v.animation, AnimationState::Failed);
+        assert_eq!(v.subtitle.as_deref(), Some("Max steps reached"));
+
+        // Stop with TERMINAL_STEP_TYPE -> Waiting ("Waiting for you")
+        let mut stop_term = event(HookEventKind::Stop, "c1");
+        stop_term.termination_reason = Some("TERMINAL_STEP_TYPE".to_string());
+        let v = sm.apply_event(stop_term, t0 + Duration::from_secs(5));
+        assert_eq!(v.animation, AnimationState::Waiting);
+        assert_eq!(v.subtitle.as_deref(), Some("Waiting for you"));
+
+        // Stop with fully_idle=false -> Waiting ("Waiting on tasks")
+        let mut stop_bg = event(HookEventKind::Stop, "c1");
+        stop_bg.termination_reason = Some("NO_TOOL_CALL".to_string());
+        stop_bg.fully_idle = Some(false);
+        let v = sm.apply_event(stop_bg, t0 + Duration::from_secs(6));
+        assert_eq!(v.animation, AnimationState::Waiting);
+        assert_eq!(v.subtitle.as_deref(), Some("Waiting on tasks"));
     }
 
     #[test]
@@ -697,13 +800,13 @@ mod tests {
         );
         assert_eq!(sm.cycle_focused_session().as_deref(), Some("beta"));
 
-        // Beta finishes -> jumps for 2.5s, then falls back to still-active alpha.
+        // Beta finishes -> reviews for STOP_SUCCESS_DURATION, then falls back to still-active alpha.
         let t2 = t1 + Duration::from_secs(1);
         let mut b_stop = event(HookEventKind::Stop, "beta");
         b_stop.termination_reason = Some("NO_TOOL_CALL".to_string());
         let v = sm.apply_event(b_stop, t2);
         assert_eq!(v.active_sessions, 1);
-        assert_eq!(v.animation, AnimationState::Jumping);
+        assert_eq!(v.animation, AnimationState::Review);
         assert_eq!(v.focused_session_id.as_deref(), Some("beta"));
 
         assert!(sm.tick(t2 + STOP_SUCCESS_DURATION));

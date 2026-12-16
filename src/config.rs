@@ -45,7 +45,7 @@ impl Default for AppConfig {
         Self {
             active_pet: Some(DEFAULT_ACTIVE_PET.to_string()),
             scale: 1.0,
-            pixel_art_filtering: true,
+            pixel_art_filtering: false,
             position: None,
             always_on_top: true,
             auto_hide_status_when_idle: true,

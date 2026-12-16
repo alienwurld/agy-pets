@@ -14,6 +14,18 @@
         "timeout": 5
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question|notify_user|request_user_input",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v agy-pets-emit >/dev/null 2>&1; then exec agy-pets-emit; elif [ -x \"$HOME/.local/bin/agy-pets-emit\" ]; then exec \"$HOME/.local/bin/agy-pets-emit\"; elif command -v agy-pets >/dev/null 2>&1; then exec agy-pets emit; elif [ -x \"$HOME/.local/bin/agy-pets\" ]; then exec \"$HOME/.local/bin/agy-pets\" emit; else printf '{}\\n'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "*",

@@ -9,7 +9,7 @@ pub const AUTO_START_ENV_VAR: &str = "AGY_PETS_AUTO_START";
 /// Environment variable overriding the `config.toml` file path.
 pub const CONFIG_ENV_VAR: &str = "AGY_PETS_CONFIG";
 
-pub const DEFAULT_ACTIVE_PET: &str = "roxy-migurdia";
+pub const DEFAULT_ACTIVE_PET: &str = "gemini-tan";
 pub const DEFAULT_VOICE_SHORTCUT: &str = "ctrl+m";
 pub const DEFAULT_FOCUS_CHAT_SHORTCUT: &str = "ctrl+l";
 pub const DEFAULT_SUBMIT_CHAT_SHORTCUT: &str = "Return";
@@ -555,7 +555,7 @@ unknown_future_flag = 123
             );
         }
 
-        // Also accept inline TOML table syntax as documented in architecture-and-build-plan.md.
+        // Also accept inline TOML table syntax.
         fs::write(
             &cfg_path,
             r#"

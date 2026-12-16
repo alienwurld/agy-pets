@@ -145,11 +145,17 @@ fn execute(command: Command) -> Result<(), String> {
 }
 
 fn resolve_pet_dirs(custom_dirs: Vec<PathBuf>, configured_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    if custom_dirs.is_empty() {
-        configured_dirs
-    } else {
-        custom_dirs
+    if !custom_dirs.is_empty() {
+        return custom_dirs;
     }
+
+    let mut dirs_out = configured_dirs;
+    for bundled in pets::bundled_pet_dirs() {
+        if !dirs_out.contains(&bundled) {
+            dirs_out.push(bundled);
+        }
+    }
+    dirs_out
 }
 
 fn run_list(
@@ -660,7 +666,7 @@ USAGE:
     agy-pets --help
 
 DAEMON OPTIONS:
-    --pet <ID>         Select pet by ID (defaults to config active_pet or roxy-migurdia)
+    --pet <ID>         Select pet by ID (defaults to config active_pet or gemini-tan)
     --state <STATE>    Initial animation state (idle, running-right, running-left,
                        waving, jumping, failed, waiting, running, review)
     --scale <FACTOR>   Display scale factor between 0.25 and 4.0 (default: config or 1.0)
@@ -947,6 +953,13 @@ mod tests {
                 "unexpected top-level plugin.json field '{key}'"
             );
         }
+        if let Some(logo_rel) = plugin_obj.get("logo").and_then(|v| v.as_str()) {
+            assert!(
+                root.join(logo_rel).is_file(),
+                "plugin logo path '{}' does not exist",
+                logo_rel
+            );
+        }
 
         let hooks_raw = fs::read_to_string(root.join("hooks.json")).unwrap();
         let hooks_json: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
@@ -1006,5 +1019,23 @@ mod tests {
             .get("command")
             .and_then(|v| v.as_str())
             .is_some_and(|cmd| cmd.contains("agy-pets")));
+    }
+
+    #[test]
+    fn discovers_bundled_gemini_tan_pet_manifest() {
+        let repo_pets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("pets");
+        let registry = PetRegistry::discover(&[repo_pets_dir]);
+        assert_eq!(registry.len(), 1);
+        let pet = registry.select(None).unwrap();
+        assert_eq!(pet.manifest.id, "gemini-tan");
+        assert_eq!(pet.manifest.display_name, "Gemini-tan");
+        assert_eq!(pet.manifest.sprite_version_number, Some(2));
+        assert!(
+            pet.manifest
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("@Luna11054")),
+            "bundled gemini-tan description should credit @Luna11054"
+        );
     }
 }

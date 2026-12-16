@@ -1054,7 +1054,7 @@ pub fn run_pet_window(
                     if let Some(proj) = ev.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         rt.project_id = Some(proj.to_string());
                     }
-                    rt.state_machine.apply_event(ev, now);
+                    rt.state_machine.apply_event(*ev, now);
                     let refresh_activity =
                         matches!(rt.active_popover, Some(ActivePopover::Activity(_)));
                     (hidden, refresh_activity)

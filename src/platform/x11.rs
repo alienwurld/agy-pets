@@ -387,7 +387,7 @@ unsafe fn load_dl_symbol<T>(handle: *mut c_void, name: &'static [u8]) -> Result<
 fn send_key_shortcut_xtest(shortcut: &KeyShortcut) -> Result<(), String> {
     unsafe {
         let x11_raw = libc::dlopen(
-            b"libX11.so.6\0".as_ptr().cast::<c_char>(),
+            c"libX11.so.6".as_ptr(),
             libc::RTLD_NOW | libc::RTLD_LOCAL,
         );
         if x11_raw.is_null() {
@@ -396,7 +396,7 @@ fn send_key_shortcut_xtest(shortcut: &KeyShortcut) -> Result<(), String> {
         let x11 = DlHandle(x11_raw);
 
         let xtst_raw = libc::dlopen(
-            b"libXtst.so.6\0".as_ptr().cast::<c_char>(),
+            c"libXtst.so.6".as_ptr(),
             libc::RTLD_NOW | libc::RTLD_LOCAL,
         );
         if xtst_raw.is_null() {

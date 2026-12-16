@@ -1,0 +1,8 @@
+{
+  "id": "gemini-tan",
+  "displayName": "Gemini-tan",
+  "description": "Default Gemini-tan desktop companion for Antigravity. Character design by @Luna11054 on X.",
+  "spritesheetPath": "spritesheet.png",
+  "spriteVersionNumber": 2,
+  "kind": "person"
+}

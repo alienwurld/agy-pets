@@ -2,5 +2,12 @@
   "name": "agy-pets",
   "displayName": "Antigravity Pets",
   "version": "0.1.0",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "alienworld1",
+    "url": "https://github.com/alienworld1"
+  },
+  "homepage": "https://github.com/alienworld1/agy-pets",
+  "repository": "https://github.com/alienworld1/agy-pets",
   "description": "Ultra-lightweight native Linux desktop companion for Google Antigravity with drop-in Codex pet spritesheet compatibility."
 }

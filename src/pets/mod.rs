@@ -2,12 +2,51 @@ pub mod manifest;
 pub mod spritesheet;
 
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use agy_pets::config::expand_tilde;
 use manifest::PetManifest;
 
-pub const DEFAULT_PET_ID: &str = "roxy-migurdia";
+pub const DEFAULT_PET_ID: &str = "gemini-tan";
+pub const DATA_DIR_ENV_VAR: &str = "AGY_PETS_DATA_DIR";
+
+/// Return deduplicated fallback directories where bundled pets (such as `gemini-tan`) may live.
+pub fn bundled_pet_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs_out.contains(&path) {
+            dirs_out.push(path);
+        }
+    };
+
+    if let Ok(raw) = env::var(DATA_DIR_ENV_VAR) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_unique(expand_tilde(trimmed).join("pets"));
+        }
+    }
+
+    if let Some(data_dir) = dirs::data_dir() {
+        push_unique(data_dir.join("agy-pets").join("pets"));
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            push_unique(exe_dir.join("pets"));
+            if let Some(prefix) = exe_dir.parent() {
+                push_unique(prefix.join("share").join("agy-pets").join("pets"));
+                push_unique(prefix.join("pets"));
+                if let Some(grandparent) = prefix.parent() {
+                    push_unique(grandparent.join("pets"));
+                }
+            }
+        }
+    }
+
+    dirs_out
+}
 
 /// A discovered pet package on disk.
 #[derive(Debug, Clone)]
@@ -105,7 +144,7 @@ impl PetRegistry {
     }
 
     /// Select a pet by explicit ID (exact, then ASCII case-insensitive), or default
-    /// to `roxy-migurdia` / first discovered pet when `preferred_id` is `None`.
+    /// to `gemini-tan` / first discovered pet when `preferred_id` is `None`.
     pub fn select(&self, preferred_id: Option<&str>) -> Option<&PetEntry> {
         if let Some(id) = preferred_id {
             let trimmed = id.trim();
@@ -164,8 +203,8 @@ mod tests {
         fs::create_dir_all(&high_prio).unwrap();
         fs::create_dir_all(&low_prio).unwrap();
 
-        write_stub_pet(&high_prio, "roxy-migurdia", "Custom Roxy");
-        write_stub_pet(&low_prio, "roxy-migurdia", "Codex Roxy");
+        write_stub_pet(&high_prio, "gemini-tan", "Custom Gemini-tan");
+        write_stub_pet(&low_prio, "gemini-tan", "Bundled Gemini-tan");
         write_stub_pet(&low_prio, "fern", "Fern");
 
         // Include a broken folder to ensure discovery continues cleanly.
@@ -177,9 +216,9 @@ mod tests {
         let registry = PetRegistry::discover(&[missing, high_prio, low_prio]);
 
         assert_eq!(registry.len(), 2);
-        let roxy = registry.select(None).unwrap();
-        assert_eq!(roxy.manifest.id, "roxy-migurdia");
-        assert_eq!(roxy.manifest.display_name, "Custom Roxy");
+        let default_pet = registry.select(None).unwrap();
+        assert_eq!(default_pet.manifest.id, "gemini-tan");
+        assert_eq!(default_pet.manifest.display_name, "Custom Gemini-tan");
 
         assert!(registry.select(Some("FERN")).is_some());
         assert!(registry.select(Some("unknown")).is_none());

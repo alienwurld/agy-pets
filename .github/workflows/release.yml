@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: aarch64
+            os: ubuntu-22.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK3 development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Stage release bundle
+        run: |
+          rm -rf dist stage
+          mkdir -p dist stage/agy-pets/bin stage/agy-pets/pets stage/agy-pets/scripts
+
+          install -m 755 target/release/agy-pets stage/agy-pets/bin/agy-pets
+          install -m 755 target/release/agy-pets-emit stage/agy-pets/bin/agy-pets-emit
+          cp -a pets/gemini-tan stage/agy-pets/pets/gemini-tan
+          cp -a plugin stage/agy-pets/plugin
+          install -m 755 scripts/install.sh stage/agy-pets/scripts/install.sh
+          cp README.md stage/agy-pets/README.md
+
+          if find stage -iname "*agent-docs*" | grep -q .; then
+            echo "error: internal agent-docs leaked into staged bundle" >&2
+            exit 1
+          fi
+
+          tar -C stage -czf "dist/agy-pets-linux-${{ matrix.arch }}.tar.gz" agy-pets
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/agy-pets-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Copy standalone installer and compute SHA-256 checksums
+        run: |
+          install -m 755 scripts/install.sh dist/install.sh
+          (cd dist && sha256sum agy-pets-linux-*.tar.gz install.sh > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "agy-pets $TAG" --generate-notes
+          fi

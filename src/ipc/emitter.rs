@@ -230,7 +230,7 @@ pub fn emit_payload_str(raw_json: &str, opts: &EmitOptions) -> EmitOutcome {
     };
     attach_antigravity_env(&mut event);
 
-    let Ok(bytes) = encode_message(&IpcMessage::HookEvent(event.clone())) else {
+    let Ok(bytes) = encode_message(&IpcMessage::HookEvent(Box::new(event.clone()))) else {
         return EmitOutcome::Ignored;
     };
 

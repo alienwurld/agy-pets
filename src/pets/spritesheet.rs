@@ -1017,23 +1017,41 @@ mod tests {
     }
 
     #[test]
-    fn roxy_test_asset_caps_idle_to_6_and_normalizes_row_10() {
-        let roxy_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("agent-docs/pets-for-testing/roxy-migurdia/spritesheet.webp");
-        if !roxy_path.is_file() {
-            return;
-        }
-        let sheet = SpriteSheet::load(&roxy_path).unwrap();
-        assert_eq!(sheet.frame_count(AnimationState::Idle), 6);
-        assert_eq!(sheet.gaze_transform(9).scale, 1.0);
-        let tf10 = sheet.gaze_transform(10);
+    fn bundled_gemini_tan_spritesheet_loads_all_v2_rows_and_scales_cleanly() {
+        let sheet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("pets/gemini-tan/spritesheet.png");
         assert!(
-            tf10.scale > 1.25,
-            "expected Roxy row 10 normalization scale > 1.25, got {}",
-            tf10.scale
+            sheet_path.is_file(),
+            "missing bundled spritesheet at {}",
+            sheet_path.display()
         );
 
-        let scaled = SpriteSheet::load_scaled(&roxy_path, 111, 120, false).unwrap();
+        let sheet = SpriteSheet::load(&sheet_path).unwrap();
+        assert_eq!(sheet.cols(), GRID_COLS);
+        assert_eq!(sheet.rows(), V2_ROWS);
+        assert!(sheet.has_gaze());
+
+        let expected_frames = [
+            (AnimationState::Idle, 6),
+            (AnimationState::RunningRight, 8),
+            (AnimationState::RunningLeft, 8),
+            (AnimationState::Waving, 4),
+            (AnimationState::Jumping, 5),
+            (AnimationState::Failed, 8),
+            (AnimationState::Waiting, 6),
+            (AnimationState::Running, 6),
+            (AnimationState::Review, 6),
+        ];
+        for (state, count) in expected_frames {
+            assert_eq!(
+                sheet.frame_count(state),
+                count,
+                "unexpected frame count for {}",
+                state.name()
+            );
+        }
+
+        let scaled = SpriteSheet::load_scaled(&sheet_path, 111, 120, false).unwrap();
         assert_eq!(scaled.cell_width(), 111);
         assert_eq!(scaled.cell_height(), 120);
         assert_eq!(scaled.surface().width(), (GRID_COLS * 111) as i32);
@@ -1041,23 +1059,26 @@ mod tests {
     }
 
     #[test]
-    fn stable_hit_rects_cover_both_idle_and_jumping_to_prevent_hover_shape_oscillation() {
-        let roxy_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("agent-docs/pets-for-testing/roxy-migurdia/spritesheet.webp");
-        if !roxy_path.is_file() {
-            return;
-        }
-        let sheet = SpriteSheet::load(&roxy_path).unwrap();
+    fn bundled_gemini_tan_stable_hit_rects_cover_body_and_stay_click_through_outside() {
+        let sheet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("pets/gemini-tan/spritesheet.png");
+        assert!(
+            sheet_path.is_file(),
+            "missing bundled spritesheet at {}",
+            sheet_path.display()
+        );
+
+        let sheet = SpriteSheet::load(&sheet_path).unwrap();
         let stable = sheet.stable_hit_rects();
         let contains_pt = |px: i32, py: i32| {
             stable
                 .iter()
                 .any(|r| px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height)
         };
-        // Point on Roxy's Idle hat brim (outside Jumping silhouette) and point in Jumping body must both stay clickable.
-        assert!(contains_pt(105, 12), "Idle hat brim must stay in unified hit rects");
-        assert!(contains_pt(80, 100), "Body center must be in unified hit rects");
-        assert!(!contains_pt(2, 2), "Outer transparent corner must remain click-through");
+        assert!(contains_pt(96, 104), "Body center must be in unified hit rects");
+        assert!(contains_pt(96, 50), "Head must be in unified hit rects");
+        assert!(!contains_pt(2, 2), "Outer top-left corner must remain click-through");
+        assert!(!contains_pt(188, 100), "Outer right margin must remain click-through");
     }
 
     fn read_self_rss_kb() -> Option<u64> {

@@ -277,7 +277,7 @@ mod tests {
     }
 
     fn sample_event(conv_id: &str) -> IpcMessage {
-        IpcMessage::HookEvent(HookEvent {
+        IpcMessage::HookEvent(Box::new(HookEvent {
             kind: HookEventKind::PreInvocation,
             conversation_id: conv_id.to_string(),
             workspace_name: Some("agy-pets".to_string()),
@@ -292,7 +292,7 @@ mod tests {
             ls_address: None,
             csrf_token: None,
             project_id: None,
-        })
+        }))
     }
 
     #[test]

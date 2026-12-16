@@ -289,10 +289,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(eol) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(eol) = input.windows(2).position(|w| w == b"\r\n") {
         let size_line = std::str::from_utf8(&input[..eol])
             .map_err(|_| "invalid chunked encoding from Antigravity".to_string())?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();

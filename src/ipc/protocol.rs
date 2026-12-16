@@ -15,7 +15,7 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcMessage {
-    HookEvent(HookEvent),
+    HookEvent(Box<HookEvent>),
     SelectPet { pet_id: String },
     ReloadPets,
     Quit,
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn round_trips_all_ipc_message_variants_and_replies() {
         let messages = vec![
-            IpcMessage::HookEvent(HookEvent {
+            IpcMessage::HookEvent(Box::new(HookEvent {
                 kind: HookEventKind::PreToolUse,
                 conversation_id: "conv-123".to_string(),
                 workspace_name: Some("agy-pets".to_string()),
@@ -118,8 +118,8 @@ mod tests {
                 ls_address: None,
                 csrf_token: None,
                 project_id: None,
-            }),
-            IpcMessage::HookEvent(HookEvent {
+            })),
+            IpcMessage::HookEvent(Box::new(HookEvent {
                 kind: HookEventKind::SessionStart,
                 conversation_id: "conv-env".to_string(),
                 workspace_name: Some("agy-pets".to_string()),
@@ -134,7 +134,7 @@ mod tests {
                 ls_address: Some("localhost:41234".to_string()),
                 csrf_token: Some("csrf-secret".to_string()),
                 project_id: Some("proj-99".to_string()),
-            }),
+            })),
             IpcMessage::SelectPet {
                 pet_id: "roxy-migurdia".to_string(),
             },

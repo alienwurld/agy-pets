@@ -15,6 +15,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::platform::x11;
 use crate::ui::menu::{self, PopoverPlacement};
 
 /// Environment variable overriding the optional local Antigravity prompt bridge socket path.
@@ -34,6 +35,7 @@ const DEFAULT_HINT_TEXT: &str = "Enter to send · Esc to close";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptContext {
     pub workspace_dir: Option<PathBuf>,
+    pub workspace_name: Option<String>,
     pub conversation_id: Option<String>,
     pub project_id: Option<String>,
     pub ls_address: Option<String>,
@@ -41,6 +43,9 @@ pub struct PromptContext {
     pub model: Option<String>,
     pub agy_cli_path: Option<PathBuf>,
     pub bridge_socket: Option<PathBuf>,
+    pub focus_chat_shortcut: Option<String>,
+    pub submit_chat_shortcut: Option<String>,
+    pub clipboard_prepared: bool,
 }
 
 /// Active dispatch transport used by `PromptDispatcher`.
@@ -49,15 +54,17 @@ pub enum DispatchBackend {
     ConversationService,
     LocalBridge,
     AgyCli,
+    AntigravityWindow,
     Unavailable,
 }
 
 impl DispatchBackend {
     pub fn badge_label(self) -> &'static str {
         match self {
-            Self::ConversationService => "Antigravity",
+            Self::ConversationService => "Antigravity API",
             Self::LocalBridge => "Bridge",
             Self::AgyCli => "agy CLI",
+            Self::AntigravityWindow => "Antigravity",
             Self::Unavailable => "Not connected",
         }
     }
@@ -525,7 +532,68 @@ impl PromptBackend for AgyCliBackend {
     }
 }
 
-/// Ordered chain of prompt dispatch backends (`ConversationService` -> `LocalBridge` -> `AgyCli`).
+type WindowAvailableFn = Box<dyn Fn() -> bool + Send + Sync>;
+type WindowSubmitFn =
+    Box<dyn Fn(Option<&str>, Option<&str>, &str) -> Result<(), String> + Send + Sync>;
+
+/// Dispatches prompts directly into an open Antigravity window's chat input via X11 focus, paste, and submit.
+pub struct AntigravityWindowBackend {
+    available_fn: WindowAvailableFn,
+    submit_fn: WindowSubmitFn,
+}
+
+impl AntigravityWindowBackend {
+    pub fn x11_default() -> Self {
+        Self {
+            available_fn: Box::new(x11::has_antigravity_window),
+            submit_fn: Box::new(x11::focus_antigravity_and_submit_clipboard),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_hooks<A, S>(available_fn: A, submit_fn: S) -> Self
+    where
+        A: Fn() -> bool + Send + Sync + 'static,
+        S: Fn(Option<&str>, Option<&str>, &str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self {
+            available_fn: Box::new(available_fn),
+            submit_fn: Box::new(submit_fn),
+        }
+    }
+}
+
+impl PromptBackend for AntigravityWindowBackend {
+    fn kind(&self) -> DispatchBackend {
+        DispatchBackend::AntigravityWindow
+    }
+
+    fn is_available(&self, _ctx: &PromptContext) -> bool {
+        (self.available_fn)()
+    }
+
+    fn dispatch(&self, _prompt: &str, ctx: &PromptContext) -> Result<DispatchOutcome, String> {
+        if !ctx.clipboard_prepared {
+            return Err("clipboard was not prepared for Antigravity chat paste".to_string());
+        }
+
+        let submit_sc = ctx.submit_chat_shortcut.as_deref().unwrap_or("Return");
+        (self.submit_fn)(
+            ctx.workspace_name.as_deref(),
+            ctx.focus_chat_shortcut.as_deref(),
+            submit_sc,
+        )?;
+
+        Ok(DispatchOutcome {
+            backend: DispatchBackend::AntigravityWindow,
+            message: "Sent to Antigravity chat".to_string(),
+            focused_window: true,
+        })
+    }
+}
+
+/// Ordered chain of prompt dispatch backends
+/// (`ConversationService` -> `LocalBridge` -> `AgyCli` -> `AntigravityWindow`).
 pub struct PromptDispatcher {
     backends: Vec<Box<dyn PromptBackend + Send + Sync>>,
 }
@@ -537,6 +605,7 @@ impl PromptDispatcher {
                 Box::new(ConversationServiceBackend),
                 Box::new(LocalBridgeBackend),
                 Box::new(AgyCliBackend),
+                Box::new(AntigravityWindowBackend::x11_default()),
             ],
         }
     }
@@ -576,7 +645,7 @@ impl PromptDispatcher {
         }
 
         Err(last_err.unwrap_or_else(|| {
-            "Antigravity not connected yet — run a turn in Antigravity first".to_string()
+            "Antigravity window not found — open Antigravity first".to_string()
         }))
     }
 }
@@ -907,7 +976,48 @@ mod tests {
             DispatchBackend::Unavailable
         );
         let err = unavailable.dispatch("hello", &ctx).unwrap_err();
-        assert!(err.contains("not connected"));
+        assert!(err.contains("not found") || err.contains("Antigravity"));
+    }
+
+    #[test]
+    fn antigravity_window_backend_requires_prepared_clipboard_and_invokes_submit_hook() {
+        let calls = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>, String)>::new()));
+        let backend = AntigravityWindowBackend::with_hooks(|| true, {
+            let calls = Arc::clone(&calls);
+            move |ws, focus_sc, submit_sc| {
+                calls.lock().unwrap().push((
+                    ws.map(ToString::to_string),
+                    focus_sc.map(ToString::to_string),
+                    submit_sc.to_string(),
+                ));
+                Ok(())
+            }
+        });
+
+        let mut ctx = PromptContext {
+            workspace_name: Some("agy-pets".to_string()),
+            focus_chat_shortcut: Some("ctrl+l".to_string()),
+            submit_chat_shortcut: Some("Return".to_string()),
+            clipboard_prepared: false,
+            ..PromptContext::default()
+        };
+        assert!(backend.is_available(&ctx));
+        assert!(backend.dispatch("hello", &ctx).is_err());
+        assert!(calls.lock().unwrap().is_empty());
+
+        ctx.clipboard_prepared = true;
+        let out = backend.dispatch("hello", &ctx).unwrap();
+        assert_eq!(out.backend, DispatchBackend::AntigravityWindow);
+        assert_eq!(out.message, "Sent to Antigravity chat");
+        assert!(out.focused_window);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(
+                Some("agy-pets".to_string()),
+                Some("ctrl+l".to_string()),
+                "Return".to_string()
+            )]
+        );
     }
 
     #[test]

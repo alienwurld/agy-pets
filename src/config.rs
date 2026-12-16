@@ -11,6 +11,8 @@ pub const CONFIG_ENV_VAR: &str = "AGY_PETS_CONFIG";
 
 pub const DEFAULT_ACTIVE_PET: &str = "roxy-migurdia";
 pub const DEFAULT_VOICE_SHORTCUT: &str = "ctrl+m";
+pub const DEFAULT_FOCUS_CHAT_SHORTCUT: &str = "ctrl+l";
+pub const DEFAULT_SUBMIT_CHAT_SHORTCUT: &str = "Return";
 pub const MIN_SCALE: f64 = 0.25;
 pub const MAX_SCALE: f64 = 4.0;
 
@@ -41,6 +43,8 @@ pub struct AppConfig {
     pub prompt_bridge_socket: Option<String>,
     pub quick_prompt_model: Option<String>,
     pub voice_shortcut: Option<String>,
+    pub focus_chat_shortcut: Option<String>,
+    pub submit_chat_shortcut: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -64,6 +68,8 @@ impl Default for AppConfig {
             prompt_bridge_socket: None,
             quick_prompt_model: None,
             voice_shortcut: None,
+            focus_chat_shortcut: None,
+            submit_chat_shortcut: None,
         }
     }
 }
@@ -102,6 +108,18 @@ impl AppConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        self.focus_chat_shortcut = self
+            .focus_chat_shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.submit_chat_shortcut = self
+            .submit_chat_shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         self
     }
 
@@ -131,6 +149,31 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| DEFAULT_VOICE_SHORTCUT.to_string())
+    }
+
+    /// Resolve the shortcut used to focus the Antigravity chat input (defaults to `ctrl+l`,
+    /// or `None` when explicitly set to `"none"` or `"off"`).
+    pub fn resolved_focus_chat_shortcut(&self) -> Option<String> {
+        match self
+            .focus_chat_shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(val) if matches!(val.to_ascii_lowercase().as_str(), "none" | "off") => None,
+            Some(val) => Some(val.to_string()),
+            None => Some(DEFAULT_FOCUS_CHAT_SHORTCUT.to_string()),
+        }
+    }
+
+    /// Resolve the shortcut used to submit the prompt in Antigravity chat (defaults to `Return`).
+    pub fn resolved_submit_chat_shortcut(&self) -> String {
+        self.submit_chat_shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| DEFAULT_SUBMIT_CHAT_SHORTCUT.to_string())
     }
 
     /// Resolve configured pet discovery directories (expanding leading `~/`),
@@ -469,6 +512,8 @@ unknown_future_flag = 123
             prompt_bridge_socket: Some("  ~/.cache/agy-pets/bridge.sock  ".to_string()),
             quick_prompt_model: Some("  flash ".to_string()),
             voice_shortcut: Some("  ctrl+shift+m  ".to_string()),
+            focus_chat_shortcut: Some("  ctrl+i  ".to_string()),
+            submit_chat_shortcut: Some("  ctrl+Return  ".to_string()),
         };
 
         let saved_path = save_config(&cfg, Some(&cfg_path)).unwrap();
@@ -495,6 +540,10 @@ unknown_future_flag = 123
         assert_eq!(loaded.quick_prompt_model.as_deref(), Some("flash"));
         assert_eq!(loaded.voice_shortcut.as_deref(), Some("ctrl+shift+m"));
         assert_eq!(loaded.resolved_voice_shortcut(), "ctrl+shift+m");
+        assert_eq!(loaded.focus_chat_shortcut.as_deref(), Some("ctrl+i"));
+        assert_eq!(loaded.resolved_focus_chat_shortcut().as_deref(), Some("ctrl+i"));
+        assert_eq!(loaded.submit_chat_shortcut.as_deref(), Some("ctrl+Return"));
+        assert_eq!(loaded.resolved_submit_chat_shortcut(), "ctrl+Return");
         if let Some(home_dir) = dirs::home_dir() {
             assert_eq!(
                 loaded.resolved_agy_cli_path(),
@@ -529,12 +578,28 @@ position = { x = 1600, y = 780 }
         assert_eq!(inline_loaded.prompt_bridge_socket, None);
         assert_eq!(inline_loaded.quick_prompt_model, None);
         assert_eq!(inline_loaded.voice_shortcut, None);
+        assert_eq!(inline_loaded.focus_chat_shortcut, None);
+        assert_eq!(inline_loaded.submit_chat_shortcut, None);
         assert_eq!(inline_loaded.resolved_agy_cli_path(), None);
         assert_eq!(inline_loaded.resolved_prompt_bridge_socket(), None);
         assert_eq!(
             inline_loaded.resolved_voice_shortcut(),
             DEFAULT_VOICE_SHORTCUT
         );
+        assert_eq!(
+            inline_loaded.resolved_focus_chat_shortcut().as_deref(),
+            Some(DEFAULT_FOCUS_CHAT_SHORTCUT)
+        );
+        assert_eq!(
+            inline_loaded.resolved_submit_chat_shortcut(),
+            DEFAULT_SUBMIT_CHAT_SHORTCUT
+        );
+
+        let disabled_focus = AppConfig {
+            focus_chat_shortcut: Some("none".to_string()),
+            ..AppConfig::default()
+        };
+        assert_eq!(disabled_focus.resolved_focus_chat_shortcut(), None);
 
         let _ = fs::remove_dir_all(&root);
     }

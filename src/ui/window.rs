@@ -28,7 +28,8 @@ use crate::ui::canvas::{
 use crate::ui::gaze::{GazeDirection, GazeTracker};
 use crate::ui::menu::{self, MenuAction, MenuSnapshot, PetMenuItem, QuickPopover};
 use crate::ui::quick_chat::{
-    PromptContext, PromptDispatcher, QuickChatAction, QuickChatPopover, QuickChatSnapshot,
+    DispatchBackend, PromptContext, PromptDispatcher, QuickChatAction, QuickChatPopover,
+    QuickChatSnapshot,
 };
 use crate::ui::wander::IdleWander;
 
@@ -1162,6 +1163,7 @@ fn build_activity_snapshot(rt: &CompanionRuntime, now: Instant) -> ActivitySnaps
 fn build_prompt_context(rt: &CompanionRuntime) -> PromptContext {
     PromptContext {
         workspace_dir: rt.state_machine.active_workspace_path(),
+        workspace_name: rt.state_machine.active_workspace_name(),
         conversation_id: rt.last_view.focused_session_id.clone(),
         project_id: rt
             .state_machine
@@ -1172,6 +1174,9 @@ fn build_prompt_context(rt: &CompanionRuntime) -> PromptContext {
         model: rt.config.quick_prompt_model.clone(),
         agy_cli_path: rt.config.resolved_agy_cli_path(),
         bridge_socket: rt.config.resolved_prompt_bridge_socket(),
+        focus_chat_shortcut: rt.config.resolved_focus_chat_shortcut(),
+        submit_chat_shortcut: Some(rt.config.resolved_submit_chat_shortcut()),
+        clipboard_prepared: false,
     }
 }
 
@@ -1412,7 +1417,7 @@ fn handle_quick_chat_action(
                 return;
             }
 
-            let (ctx, dispatcher, open_quick_chat) = {
+            let (mut ctx, dispatcher, open_quick_chat) = {
                 let rt = runtime_rc.borrow();
                 let pop = match rt.active_popover.as_ref() {
                     Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
@@ -1425,7 +1430,22 @@ fn handle_quick_chat_action(
                 )
             };
 
-            if let Some(pop) = open_quick_chat {
+            let preferred = dispatcher.preferred_backend(&ctx);
+            if preferred == DispatchBackend::AntigravityWindow {
+                let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+                clipboard.set_text(&trimmed);
+                clipboard.store();
+                ctx.clipboard_prepared = true;
+
+                close_active_popover(runtime_rc, window, drawing_area);
+                let now = Instant::now();
+                runtime_rc.borrow_mut().transient_status = Some((
+                    "Quick Prompt".to_string(),
+                    "Sending to Antigravity...".to_string(),
+                    now + TRANSIENT_STATUS_DURATION,
+                ));
+                sync_runtime(runtime_rc, window, drawing_area);
+            } else if let Some(pop) = open_quick_chat {
                 pop.set_sending(true);
             }
 

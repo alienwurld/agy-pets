@@ -490,6 +490,47 @@ pub fn send_key_shortcut(spec: &str) -> Result<(), String> {
     }
 }
 
+/// Inspect `wmctrl -lx` to check whether any Antigravity window is currently open.
+pub fn has_antigravity_window() -> bool {
+    let output = match Command::new("wmctrl").arg("-lx").output() {
+        Ok(out) if out.status.success() => out,
+        _ => return false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_antigravity_window_id_for(&stdout, None).is_some()
+}
+
+/// Focus the Antigravity window and paste+submit the clipboard contents into its chat box.
+pub fn focus_antigravity_and_submit_clipboard(
+    preferred_workspace: Option<&str>,
+    focus_chat_shortcut: Option<&str>,
+    submit_shortcut: &str,
+) -> Result<(), String> {
+    let focus_spec = focus_chat_shortcut
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| !matches!(s.to_ascii_lowercase().as_str(), "none" | "off"));
+    if let Some(sc) = focus_spec {
+        parse_shortcut(sc)?;
+    }
+    let submit_spec = submit_shortcut.trim();
+    parse_shortcut(submit_spec)?;
+
+    let win_id = focus_antigravity_window_id(preferred_workspace)
+        .ok_or_else(|| "Antigravity window not found".to_string())?;
+    wait_for_active_window(&win_id, Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(70));
+
+    if let Some(sc) = focus_spec {
+        send_key_shortcut(sc)?;
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    send_key_shortcut("ctrl+v")?;
+    thread::sleep(Duration::from_millis(140));
+    send_key_shortcut(submit_spec)
+}
+
 /// Focus the Antigravity window and send its keyboard shortcut (e.g. `ctrl+m` for voice dictation).
 pub fn focus_antigravity_and_send_shortcut(
     preferred_workspace: Option<&str>,
@@ -619,6 +660,10 @@ mod tests {
             parse_net_active_window_id("_NET_ACTIVE_WINDOW(WINDOW): not found"),
             None
         );
+
+        // Rejects invalid shortcuts up front before attempting any X11/wmctrl calls.
+        assert!(focus_antigravity_and_submit_clipboard(None, Some("ctrl"), "Return").is_err());
+        assert!(focus_antigravity_and_submit_clipboard(None, Some("ctrl+l"), "").is_err());
     }
 
     #[test]

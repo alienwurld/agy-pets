@@ -327,6 +327,7 @@ pub enum MenuAction {
     SetCursorGaze(bool),
     SetIdleWander(bool),
     SetPixelArt(bool),
+    OpenActivity,
     ReloadPets,
     Hide,
     Quit,
@@ -448,6 +449,13 @@ where
     );
 
     menu.append(&gtk::SeparatorMenuItem::new());
+
+    let activity_item = gtk::MenuItem::with_label("Activity Feed");
+    {
+        let cb = Rc::clone(&callback);
+        activity_item.connect_activate(move |_| cb(MenuAction::OpenActivity));
+    }
+    menu.append(&activity_item);
 
     let reload_item = gtk::MenuItem::with_label("Reload Pets Folder");
     {
@@ -750,6 +758,15 @@ where
     title_box.pack_start(&title_lbl, false, false, 0);
     title_box.pack_start(&sub_lbl, false, false, 0);
 
+    let activity_icon_btn = gtk::Button::with_label("≡");
+    activity_icon_btn.set_relief(gtk::ReliefStyle::None);
+    activity_icon_btn.set_tooltip_text(Some("Recent activity & sessions"));
+    activity_icon_btn.style_context().add_class("agy-icon-btn");
+    {
+        let cb = Rc::clone(&callback);
+        activity_icon_btn.connect_clicked(move |_| cb(MenuAction::OpenActivity));
+    }
+
     let reload_icon_btn = gtk::Button::with_label("↻");
     reload_icon_btn.set_relief(gtk::ReliefStyle::None);
     reload_icon_btn.set_tooltip_text(Some("Reload pets folder"));
@@ -759,8 +776,12 @@ where
         reload_icon_btn.connect_clicked(move |_| cb(MenuAction::ReloadPets));
     }
 
+    let header_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    header_actions.pack_start(&activity_icon_btn, false, false, 0);
+    header_actions.pack_start(&reload_icon_btn, false, false, 0);
+
     header.pack_start(&title_box, true, true, 0);
-    header.pack_end(&reload_icon_btn, false, false, 0);
+    header.pack_end(&header_actions, false, false, 0);
     card.pack_start(&header, false, false, 0);
 
     // Pets list section

@@ -76,6 +76,7 @@ struct SessionState {
     revert_at: Option<(Instant, AnimationState)>,
     project_name: Option<String>,
     workspace_path: Option<String>,
+    project_id: Option<String>,
     task_title: Option<String>,
     subtitle: String,
     last_updated: Instant,
@@ -126,6 +127,7 @@ impl StateMachine {
                     revert_at: None,
                     project_name: None,
                     workspace_path: None,
+                    project_id: None,
                     task_title: None,
                     subtitle: "Idle".to_string(),
                     last_updated: now,
@@ -140,6 +142,16 @@ impl StateMachine {
 
             if let Some(ws_path) = event_workspace_path {
                 session.workspace_path = Some(ws_path);
+            }
+
+            if let Some(proj_id) = event
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+                .map(ToString::to_string)
+            {
+                session.project_id = Some(proj_id);
             }
 
             if let Some(user_input) = event_user_input.as_ref() {
@@ -523,6 +535,28 @@ impl StateMachine {
             .and_then(|(_, s)| s.project_name.clone())
     }
 
+    /// Return the Antigravity project ID of the focused (or most recently updated) session.
+    pub fn active_project_id(&self) -> Option<String> {
+        let focused_id = self
+            .focused_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .and_then(|s| s.project_id.clone());
+        if focused_id.is_some() {
+            return focused_id;
+        }
+
+        self.sessions
+            .iter()
+            .filter(|(_, s)| s.project_id.is_some())
+            .max_by(|(id_a, a), (id_b, b)| {
+                a.last_updated
+                    .cmp(&b.last_updated)
+                    .then_with(|| id_a.cmp(id_b))
+            })
+            .and_then(|(_, s)| s.project_id.clone())
+    }
+
     /// Record a local companion activity item (such as dispatching a quick prompt).
     pub fn record_local_activity(&mut self, summary: String, kind: ActivityKind, now: Instant) {
         let project_name = self.active_workspace_name();
@@ -588,6 +622,9 @@ mod tests {
             termination_reason: None,
             fully_idle: None,
             awaiting_user_input: false,
+            ls_address: None,
+            csrf_token: None,
+            project_id: None,
         }
     }
 
@@ -842,6 +879,7 @@ mod tests {
         let mut start = event(HookEventKind::SessionStart, "alpha");
         start.workspace_name = Some("agy-pets".to_string());
         start.workspace_path = Some("/home/user/projects/agy-pets".to_string());
+        start.project_id = Some("proj-alpha".to_string());
         sm.apply_event(start, t0);
 
         let t1 = t0 + Duration::from_secs(1);
@@ -853,6 +891,7 @@ mod tests {
         let mut beta_start = event(HookEventKind::SessionStart, "beta");
         beta_start.workspace_name = Some("other-repo".to_string());
         beta_start.workspace_path = Some("/home/user/projects/other-repo".to_string());
+        beta_start.project_id = Some("proj-beta".to_string());
         sm.apply_event(beta_start, t2);
 
         let t3 = t0 + Duration::from_secs(3);
@@ -875,6 +914,7 @@ mod tests {
             Some(PathBuf::from("/home/user/projects/other-repo"))
         );
         assert_eq!(sm.active_workspace_name().as_deref(), Some("other-repo"));
+        assert_eq!(sm.active_project_id().as_deref(), Some("proj-beta"));
 
         // Focusing alpha switches workspace resolution and view state.
         assert!(sm.focus_session("alpha"));
@@ -884,6 +924,7 @@ mod tests {
             Some(PathBuf::from("/home/user/projects/agy-pets"))
         );
         assert_eq!(sm.active_workspace_name().as_deref(), Some("agy-pets"));
+        assert_eq!(sm.active_project_id().as_deref(), Some("proj-alpha"));
         assert_eq!(
             sm.view_state().focused_session_id.as_deref(),
             Some("alpha")

@@ -10,6 +10,7 @@ pub const AUTO_START_ENV_VAR: &str = "AGY_PETS_AUTO_START";
 pub const CONFIG_ENV_VAR: &str = "AGY_PETS_CONFIG";
 
 pub const DEFAULT_ACTIVE_PET: &str = "roxy-migurdia";
+pub const DEFAULT_VOICE_SHORTCUT: &str = "ctrl+m";
 pub const MIN_SCALE: f64 = 0.25;
 pub const MAX_SCALE: f64 = 4.0;
 
@@ -38,6 +39,8 @@ pub struct AppConfig {
     pub pet_dirs: Vec<String>,
     pub agy_cli_path: Option<String>,
     pub prompt_bridge_socket: Option<String>,
+    pub quick_prompt_model: Option<String>,
+    pub voice_shortcut: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -59,6 +62,8 @@ impl Default for AppConfig {
             ],
             agy_cli_path: None,
             prompt_bridge_socket: None,
+            quick_prompt_model: None,
+            voice_shortcut: None,
         }
     }
 }
@@ -85,6 +90,18 @@ impl AppConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        self.quick_prompt_model = self
+            .quick_prompt_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.voice_shortcut = self
+            .voice_shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         self
     }
 
@@ -104,6 +121,16 @@ impl AppConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(expand_tilde)
+    }
+
+    /// Resolve the voice input shortcut (defaults to `ctrl+m`).
+    pub fn resolved_voice_shortcut(&self) -> String {
+        self.voice_shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| DEFAULT_VOICE_SHORTCUT.to_string())
     }
 
     /// Resolve configured pet discovery directories (expanding leading `~/`),
@@ -440,6 +467,8 @@ unknown_future_flag = 123
             pet_dirs: vec!["~/my-pets".to_string(), "/opt/pets".to_string()],
             agy_cli_path: Some("  ~/bin/agy ".to_string()),
             prompt_bridge_socket: Some("  ~/.cache/agy-pets/bridge.sock  ".to_string()),
+            quick_prompt_model: Some("  flash ".to_string()),
+            voice_shortcut: Some("  ctrl+shift+m  ".to_string()),
         };
 
         let saved_path = save_config(&cfg, Some(&cfg_path)).unwrap();
@@ -463,6 +492,9 @@ unknown_future_flag = 123
             loaded.prompt_bridge_socket.as_deref(),
             Some("~/.cache/agy-pets/bridge.sock")
         );
+        assert_eq!(loaded.quick_prompt_model.as_deref(), Some("flash"));
+        assert_eq!(loaded.voice_shortcut.as_deref(), Some("ctrl+shift+m"));
+        assert_eq!(loaded.resolved_voice_shortcut(), "ctrl+shift+m");
         if let Some(home_dir) = dirs::home_dir() {
             assert_eq!(
                 loaded.resolved_agy_cli_path(),
@@ -495,8 +527,14 @@ position = { x = 1600, y = 780 }
         assert!(inline_loaded.auto_start_from_hooks);
         assert_eq!(inline_loaded.agy_cli_path, None);
         assert_eq!(inline_loaded.prompt_bridge_socket, None);
+        assert_eq!(inline_loaded.quick_prompt_model, None);
+        assert_eq!(inline_loaded.voice_shortcut, None);
         assert_eq!(inline_loaded.resolved_agy_cli_path(), None);
         assert_eq!(inline_loaded.resolved_prompt_bridge_socket(), None);
+        assert_eq!(
+            inline_loaded.resolved_voice_shortcut(),
+            DEFAULT_VOICE_SHORTCUT
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

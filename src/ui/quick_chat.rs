@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -11,12 +11,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use agy_pets::config::expand_tilde;
-use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::platform::x11;
 use crate::ui::menu::{self, PopoverPlacement};
 
 /// Environment variable overriding the optional local Antigravity prompt bridge socket path.
@@ -26,6 +24,10 @@ pub const AGY_CLI_ENV_VAR: &str = "AGY_CLI_PATH";
 
 const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_millis(150);
 const BRIDGE_READ_TIMEOUT: Duration = Duration::from_millis(500);
+const CONVERSATION_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const CONVERSATION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONVERSATION_READ_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_HINT_TEXT: &str = "Enter to send · Esc to close";
 
 /// Runtime context supplied to `PromptDispatcher` backends.
@@ -33,6 +35,10 @@ const DEFAULT_HINT_TEXT: &str = "Enter to send · Esc to close";
 pub struct PromptContext {
     pub workspace_dir: Option<PathBuf>,
     pub conversation_id: Option<String>,
+    pub project_id: Option<String>,
+    pub ls_address: Option<String>,
+    pub csrf_token: Option<String>,
+    pub model: Option<String>,
     pub agy_cli_path: Option<PathBuf>,
     pub bridge_socket: Option<PathBuf>,
 }
@@ -40,17 +46,19 @@ pub struct PromptContext {
 /// Active dispatch transport used by `PromptDispatcher`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchBackend {
+    ConversationService,
     LocalBridge,
     AgyCli,
-    ClipboardFocus,
+    Unavailable,
 }
 
 impl DispatchBackend {
     pub fn badge_label(self) -> &'static str {
         match self {
+            Self::ConversationService => "Antigravity",
             Self::LocalBridge => "Bridge",
             Self::AgyCli => "agy CLI",
-            Self::ClipboardFocus => "Copy & Focus",
+            Self::Unavailable => "Not connected",
         }
     }
 }
@@ -64,10 +72,240 @@ pub struct DispatchOutcome {
 }
 
 /// Pluggable prompt transport backend.
-pub trait PromptBackend {
+pub trait PromptBackend: Send + Sync {
     fn kind(&self) -> DispatchBackend;
     fn is_available(&self, ctx: &PromptContext) -> bool;
     fn dispatch(&self, prompt: &str, ctx: &PromptContext) -> Result<DispatchOutcome, String>;
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateConversationRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    prompt: [PromptTextItem<'a>; 1],
+}
+
+#[derive(Debug, Serialize)]
+struct PromptTextItem<'a> {
+    text: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectErrorReply {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Dispatches prompts directly into Antigravity's local `ConversationService/CreateConversation` API.
+#[derive(Debug, Default)]
+pub struct ConversationServiceBackend;
+
+impl ConversationServiceBackend {
+    fn normalize_address(raw: &str) -> Option<&str> {
+        let trimmed = raw
+            .trim()
+            .strip_prefix("http://")
+            .unwrap_or(raw.trim())
+            .trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('/') {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    fn connect_stream(addr: &str) -> Result<TcpStream, String> {
+        let addrs: Vec<_> = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("failed to resolve Antigravity address '{addr}': {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("no socket addresses resolved for '{addr}'"));
+        }
+
+        let mut last_err = None;
+        for sock_addr in addrs {
+            match TcpStream::connect_timeout(&sock_addr, CONVERSATION_CONNECT_TIMEOUT) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        Err(format!(
+            "failed to connect to Antigravity ({addr}): {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "connection refused".to_string())
+        ))
+    }
+}
+
+impl PromptBackend for ConversationServiceBackend {
+    fn kind(&self) -> DispatchBackend {
+        DispatchBackend::ConversationService
+    }
+
+    fn is_available(&self, ctx: &PromptContext) -> bool {
+        let has_addr = ctx
+            .ls_address
+            .as_deref()
+            .and_then(Self::normalize_address)
+            .is_some();
+        let has_token = ctx
+            .csrf_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && !t.contains('\r') && !t.contains('\n'));
+        has_addr && has_token
+    }
+
+    fn dispatch(&self, prompt: &str, ctx: &PromptContext) -> Result<DispatchOutcome, String> {
+        let addr = ctx
+            .ls_address
+            .as_deref()
+            .and_then(Self::normalize_address)
+            .ok_or_else(|| "Antigravity server address unavailable".to_string())?;
+        let token = ctx
+            .csrf_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.contains('\r') && !t.contains('\n'))
+            .ok_or_else(|| "Antigravity CSRF token unavailable".to_string())?;
+
+        let payload = CreateConversationRequest {
+            project_id: ctx
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            model: ctx
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            prompt: [PromptTextItem { text: prompt }],
+        };
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| format!("failed to serialize CreateConversation payload: {e}"))?;
+
+        let mut request = format!(
+            "POST /product.v1.ConversationService/CreateConversation HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Content-Type: application/json\r\n\
+             Connect-Protocol-Version: 1\r\n\
+             x-antigravity-csrf-token: {token}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&body);
+
+        let mut stream = Self::connect_stream(addr)?;
+        let _ = stream.set_write_timeout(Some(CONVERSATION_WRITE_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(CONVERSATION_READ_TIMEOUT));
+        stream
+            .write_all(&request)
+            .map_err(|e| format!("failed sending prompt to Antigravity: {e}"))?;
+        let _ = stream.flush();
+
+        let mut raw_resp = Vec::with_capacity(1024);
+        let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES as u64);
+        limited
+            .read_to_end(&mut raw_resp)
+            .map_err(|e| format!("failed reading Antigravity response: {e}"))?;
+
+        let (status, resp_body) = parse_http_response(&raw_resp)?;
+        if (200..300).contains(&status) {
+            return Ok(DispatchOutcome {
+                backend: DispatchBackend::ConversationService,
+                message: "Sent to Antigravity".to_string(),
+                focused_window: false,
+            });
+        }
+
+        let detail = serde_json::from_slice::<ConnectErrorReply>(&resp_body)
+            .ok()
+            .and_then(|err| err.message)
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+
+        match detail {
+            Some(msg) => Err(format!("Antigravity returned HTTP {status}: {msg}")),
+            None => Err(format!("Antigravity returned HTTP {status}")),
+        }
+    }
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let (header_bytes, body_raw) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+    {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        return Err("invalid HTTP response from Antigravity".to_string());
+    };
+
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|_| "non-UTF8 HTTP headers from Antigravity".to_string())?;
+    let mut lines = header_text.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response from Antigravity".to_string())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line '{status_line}'"))?;
+
+    let is_chunked = lines.any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+
+    let body = if is_chunked {
+        decode_chunked_body(body_raw)?
+    } else {
+        body_raw.to_vec()
+    };
+
+    Ok((status, body))
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(eol) = input.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&input[..eol])
+            .map_err(|_| "invalid chunked encoding from Antigravity".to_string())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid HTTP chunk size '{hex_part}'"))?;
+        input = &input[eol + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if input.len() < chunk_len {
+            out.extend_from_slice(input);
+            break;
+        }
+        out.extend_from_slice(&input[..chunk_len]);
+        input = &input[chunk_len..];
+        if input.starts_with(b"\r\n") {
+            input = &input[2..];
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Serialize)]
@@ -287,84 +525,24 @@ impl PromptBackend for AgyCliBackend {
     }
 }
 
-type ClipboardCopyFn = Box<dyn Fn(&str) -> Result<(), String>>;
-type FocusWindowFn = Box<dyn Fn() -> bool>;
-
-/// Fallback backend: copies the prompt to the clipboard and focuses Antigravity.
-pub struct ClipboardFocusBackend {
-    copy_fn: ClipboardCopyFn,
-    focus_fn: FocusWindowFn,
-}
-
-impl ClipboardFocusBackend {
-    pub fn gtk_default() -> Self {
-        Self {
-            copy_fn: Box::new(|text| {
-                let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
-                clipboard.set_text(text);
-                clipboard.store();
-                Ok(())
-            }),
-            focus_fn: Box::new(x11::focus_antigravity_window),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn with_hooks<C, F>(copy_fn: C, focus_fn: F) -> Self
-    where
-        C: Fn(&str) -> Result<(), String> + 'static,
-        F: Fn() -> bool + 'static,
-    {
-        Self {
-            copy_fn: Box::new(copy_fn),
-            focus_fn: Box::new(focus_fn),
-        }
-    }
-}
-
-impl PromptBackend for ClipboardFocusBackend {
-    fn kind(&self) -> DispatchBackend {
-        DispatchBackend::ClipboardFocus
-    }
-
-    fn is_available(&self, _ctx: &PromptContext) -> bool {
-        true
-    }
-
-    fn dispatch(&self, prompt: &str, _ctx: &PromptContext) -> Result<DispatchOutcome, String> {
-        (self.copy_fn)(prompt)?;
-        let focused = (self.focus_fn)();
-        let message = if focused {
-            "Copied & focused Antigravity — paste to send".to_string()
-        } else {
-            "Copied to clipboard — paste in Antigravity".to_string()
-        };
-        Ok(DispatchOutcome {
-            backend: DispatchBackend::ClipboardFocus,
-            message,
-            focused_window: focused,
-        })
-    }
-}
-
-/// Ordered chain of prompt dispatch backends (`LocalBridge` -> `AgyCli` -> `ClipboardFocus`).
+/// Ordered chain of prompt dispatch backends (`ConversationService` -> `LocalBridge` -> `AgyCli`).
 pub struct PromptDispatcher {
-    backends: Vec<Box<dyn PromptBackend>>,
+    backends: Vec<Box<dyn PromptBackend + Send + Sync>>,
 }
 
 impl PromptDispatcher {
     pub fn default_chain() -> Self {
         Self {
             backends: vec![
+                Box::new(ConversationServiceBackend),
                 Box::new(LocalBridgeBackend),
                 Box::new(AgyCliBackend),
-                Box::new(ClipboardFocusBackend::gtk_default()),
             ],
         }
     }
 
     #[cfg(test)]
-    pub fn with_backends(backends: Vec<Box<dyn PromptBackend>>) -> Self {
+    pub fn with_backends(backends: Vec<Box<dyn PromptBackend + Send + Sync>>) -> Self {
         Self { backends }
     }
 
@@ -373,7 +551,7 @@ impl PromptDispatcher {
             .iter()
             .find(|b| b.is_available(ctx))
             .map(|b| b.kind())
-            .unwrap_or(DispatchBackend::ClipboardFocus)
+            .unwrap_or(DispatchBackend::Unavailable)
     }
 
     pub fn dispatch(
@@ -397,7 +575,9 @@ impl PromptDispatcher {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| "No prompt dispatch backend available".to_string()))
+        Err(last_err.unwrap_or_else(|| {
+            "Antigravity not connected yet — run a turn in Antigravity first".to_string()
+        }))
     }
 }
 
@@ -426,6 +606,7 @@ pub enum QuickChatAction {
 pub struct QuickChatPopover {
     window: gtk::Window,
     entry: gtk::Entry,
+    send_btn: gtk::Button,
     feedback_lbl: gtk::Label,
 }
 
@@ -547,12 +728,29 @@ impl QuickChatPopover {
         let popover = Self {
             window,
             entry,
+            send_btn,
             feedback_lbl,
         };
         popover.reposition(anchor_rect_root);
         popover.window.present();
         popover.entry.grab_focus();
         popover
+    }
+
+    pub fn set_sending(&self, sending: bool) {
+        self.entry.set_sensitive(!sending);
+        if sending {
+            self.send_btn.set_sensitive(false);
+            let ctx = self.feedback_lbl.style_context();
+            ctx.remove_class("agy-feedback-ok");
+            ctx.remove_class("agy-feedback-err");
+            ctx.add_class("agy-popover-sub");
+            self.feedback_lbl.set_text("Sending to Antigravity...");
+        } else {
+            let has_text = !self.entry.text().trim().is_empty();
+            self.send_btn.set_sensitive(has_text);
+            self.entry.grab_focus();
+        }
     }
 
     pub fn show_feedback(&self, ok: bool, message: &str, clear_entry: bool) {
@@ -591,8 +789,9 @@ impl QuickChatPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -613,7 +812,7 @@ mod tests {
         kind: DispatchBackend,
         available: bool,
         result: Result<String, String>,
-        calls: Rc<RefCell<Vec<String>>>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl PromptBackend for StubBackend {
@@ -626,12 +825,12 @@ mod tests {
         }
 
         fn dispatch(&self, prompt: &str, _ctx: &PromptContext) -> Result<DispatchOutcome, String> {
-            self.calls.borrow_mut().push(prompt.to_string());
+            self.calls.lock().unwrap().push(prompt.to_string());
             match &self.result {
                 Ok(msg) => Ok(DispatchOutcome {
                     backend: self.kind,
                     message: msg.clone(),
-                    focused_window: self.kind == DispatchBackend::ClipboardFocus,
+                    focused_window: false,
                 }),
                 Err(err) => Err(err.clone()),
             }
@@ -640,61 +839,170 @@ mod tests {
 
     #[test]
     fn dispatcher_rejects_empty_prompt_and_respects_priority_and_fallback() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let ctx = PromptContext::default();
 
-        // 1. Bridge available and succeeds -> prefers Bridge without touching fallbacks.
+        // 1. ConversationService available and succeeds -> prefers it without touching fallbacks.
         let dispatcher = PromptDispatcher::with_backends(vec![
+            Box::new(StubBackend {
+                kind: DispatchBackend::ConversationService,
+                available: true,
+                result: Ok("ok-conv".to_string()),
+                calls: Arc::clone(&calls),
+            }),
             Box::new(StubBackend {
                 kind: DispatchBackend::LocalBridge,
                 available: true,
                 result: Ok("ok-bridge".to_string()),
-                calls: Rc::clone(&calls),
+                calls: Arc::clone(&calls),
+            }),
+        ]);
+        assert_eq!(
+            dispatcher.preferred_backend(&ctx),
+            DispatchBackend::ConversationService
+        );
+        assert!(dispatcher.dispatch("   \n\t ", &ctx).is_err());
+        assert!(calls.lock().unwrap().is_empty());
+
+        let outcome = dispatcher.dispatch("  hello world  ", &ctx).unwrap();
+        assert_eq!(outcome.backend, DispatchBackend::ConversationService);
+        assert_eq!(outcome.message, "ok-conv");
+        assert_eq!(calls.lock().unwrap().as_slice(), &["hello world"]);
+
+        // 2. ConversationService fails -> skips unavailable Bridge, falls back to AgyCli.
+        calls.lock().unwrap().clear();
+        let fallback_dispatcher = PromptDispatcher::with_backends(vec![
+            Box::new(StubBackend {
+                kind: DispatchBackend::ConversationService,
+                available: true,
+                result: Err("ls down".to_string()),
+                calls: Arc::clone(&calls),
+            }),
+            Box::new(StubBackend {
+                kind: DispatchBackend::LocalBridge,
+                available: false,
+                result: Ok("skipped".to_string()),
+                calls: Arc::clone(&calls),
             }),
             Box::new(StubBackend {
                 kind: DispatchBackend::AgyCli,
                 available: true,
                 result: Ok("ok-cli".to_string()),
-                calls: Rc::clone(&calls),
-            }),
-        ]);
-        assert_eq!(
-            dispatcher.preferred_backend(&ctx),
-            DispatchBackend::LocalBridge
-        );
-        assert!(dispatcher.dispatch("   \n\t ", &ctx).is_err());
-        assert!(calls.borrow().is_empty());
-
-        let outcome = dispatcher.dispatch("  hello world  ", &ctx).unwrap();
-        assert_eq!(outcome.backend, DispatchBackend::LocalBridge);
-        assert_eq!(outcome.message, "ok-bridge");
-        assert_eq!(calls.borrow().as_slice(), &["hello world"]);
-
-        // 2. Bridge fails at dispatch -> falls back to AgyCli, skipping unavailable Clipboard.
-        calls.borrow_mut().clear();
-        let fallback_dispatcher = PromptDispatcher::with_backends(vec![
-            Box::new(StubBackend {
-                kind: DispatchBackend::LocalBridge,
-                available: true,
-                result: Err("bridge down".to_string()),
-                calls: Rc::clone(&calls),
-            }),
-            Box::new(StubBackend {
-                kind: DispatchBackend::AgyCli,
-                available: false,
-                result: Ok("skipped".to_string()),
-                calls: Rc::clone(&calls),
-            }),
-            Box::new(StubBackend {
-                kind: DispatchBackend::ClipboardFocus,
-                available: true,
-                result: Ok("copied".to_string()),
-                calls: Rc::clone(&calls),
+                calls: Arc::clone(&calls),
             }),
         ]);
         let outcome = fallback_dispatcher.dispatch("fix tests", &ctx).unwrap();
-        assert_eq!(outcome.backend, DispatchBackend::ClipboardFocus);
-        assert_eq!(calls.borrow().as_slice(), &["fix tests", "fix tests"]);
+        assert_eq!(outcome.backend, DispatchBackend::AgyCli);
+        assert_eq!(calls.lock().unwrap().as_slice(), &["fix tests", "fix tests"]);
+
+        // 3. No available backend -> reports Unavailable and clear connection error.
+        let unavailable = PromptDispatcher::with_backends(vec![Box::new(StubBackend {
+            kind: DispatchBackend::ConversationService,
+            available: false,
+            result: Ok("unused".to_string()),
+            calls: Arc::clone(&calls),
+        })]);
+        assert_eq!(
+            unavailable.preferred_backend(&ctx),
+            DispatchBackend::Unavailable
+        );
+        let err = unavailable.dispatch("hello", &ctx).unwrap_err();
+        assert!(err.contains("not connected"));
+    }
+
+    #[test]
+    fn conversation_service_backend_posts_create_conversation_and_handles_errors() {
+        let backend = ConversationServiceBackend;
+        let empty_ctx = PromptContext::default();
+        assert!(!backend.is_available(&empty_ctx));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_head = Vec::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    request_head.push(line);
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                captured.push((request_head, String::from_utf8(body).unwrap()));
+
+                let response = match idx {
+                    0 => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Content-Length: 23\r\n\r\n",
+                        "{\"conversation\":{\"id\":1}}"
+                    ),
+                    1 => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Transfer-Encoding: chunked\r\n\r\n",
+                        "2\r\n{}\r\n0\r\n\r\n"
+                    ),
+                    _ => concat!(
+                        "HTTP/1.1 401 Unauthorized\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Content-Length: 31\r\n\r\n",
+                        "{\"message\":\"bad csrf token\"}"
+                    ),
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        let ctx = PromptContext {
+            project_id: Some("proj-42".to_string()),
+            ls_address: Some(format!("http://{addr}/")),
+            csrf_token: Some("csrf-xyz".to_string()),
+            model: Some("flash".to_string()),
+            ..PromptContext::default()
+        };
+        assert!(backend.is_available(&ctx));
+
+        let ok1 = backend.dispatch("run unit tests", &ctx).unwrap();
+        assert_eq!(ok1.backend, DispatchBackend::ConversationService);
+        assert_eq!(ok1.message, "Sent to Antigravity");
+
+        let ok2 = backend.dispatch("chunked test", &ctx).unwrap();
+        assert_eq!(ok2.backend, DispatchBackend::ConversationService);
+
+        let err = backend.dispatch("bad auth", &ctx).unwrap_err();
+        assert!(err.contains("401"));
+        assert!(err.contains("bad csrf token"));
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 3);
+        let (head0, body0) = &captured[0];
+        assert!(head0[0].starts_with("POST /product.v1.ConversationService/CreateConversation HTTP/1.1"));
+        assert!(head0
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("Connect-Protocol-Version: 1\r\n")));
+        assert!(head0
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("x-antigravity-csrf-token: csrf-xyz\r\n")));
+        let parsed: serde_json::Value = serde_json::from_str(body0).unwrap();
+        assert_eq!(parsed["projectId"], "proj-42");
+        assert_eq!(parsed["model"], "flash");
+        assert_eq!(parsed["prompt"][0]["text"], "run unit tests");
     }
 
     #[test]
@@ -706,8 +1014,8 @@ mod tests {
         let ctx = PromptContext {
             workspace_dir: Some(PathBuf::from("/tmp/repo")),
             conversation_id: Some("conv-42".to_string()),
-            agy_cli_path: None,
             bridge_socket: Some(sock_path.clone()),
+            ..PromptContext::default()
         };
 
         // Missing socket is unavailable.
@@ -786,9 +1094,8 @@ mod tests {
         let backend = AgyCliBackend;
         let ctx = PromptContext {
             workspace_dir: Some(work_dir.clone()),
-            conversation_id: None,
             agy_cli_path: Some(bin_path),
-            bridge_socket: None,
+            ..PromptContext::default()
         };
         assert!(backend.is_available(&ctx));
 
@@ -817,33 +1124,5 @@ mod tests {
         assert_eq!(lines[2], "build milestone 5");
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn clipboard_focus_backend_copies_and_reports_focus_state() {
-        let copied = Rc::new(RefCell::new(None::<String>));
-        let ctx = PromptContext::default();
-
-        let focused_backend = ClipboardFocusBackend::with_hooks(
-            {
-                let copied = Rc::clone(&copied);
-                move |text| {
-                    *copied.borrow_mut() = Some(text.to_string());
-                    Ok(())
-                }
-            },
-            || true,
-        );
-        assert!(focused_backend.is_available(&ctx));
-        let out1 = focused_backend.dispatch("hello pet", &ctx).unwrap();
-        assert_eq!(out1.backend, DispatchBackend::ClipboardFocus);
-        assert!(out1.focused_window);
-        assert!(out1.message.contains("focused"));
-        assert_eq!(copied.borrow().as_deref(), Some("hello pet"));
-
-        let unfocused_backend = ClipboardFocusBackend::with_hooks(|_| Ok(()), || false);
-        let out2 = unfocused_backend.dispatch("hello pet", &ctx).unwrap();
-        assert!(!out2.focused_window);
-        assert!(out2.message.contains("clipboard"));
     }
 }

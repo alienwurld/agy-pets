@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -56,6 +57,7 @@ impl IpcServer {
 
         let listener = UnixListener::bind(&socket_path)
             .map_err(|e| format!("failed to bind Unix socket {}: {e}", socket_path.display()))?;
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("failed to set listener non-blocking: {e}"))?;
@@ -287,6 +289,9 @@ mod tests {
             termination_reason: None,
             fully_idle: None,
             awaiting_user_input: false,
+            ls_address: None,
+            csrf_token: None,
+            project_id: None,
         })
     }
 

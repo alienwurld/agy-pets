@@ -1,4 +1,8 @@
+use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void, CString};
 use std::process::Command;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use gtk::gdk;
 use gtk::prelude::*;
@@ -124,27 +128,46 @@ pub fn anchor_resized_window(
     }
 }
 
-/// Focus the Antigravity desktop window via `wmctrl`, returning `true` if activated.
-pub fn focus_antigravity_window() -> bool {
+/// Focus the Antigravity desktop window (preferring one matching `preferred_workspace`) via `wmctrl`.
+pub fn focus_antigravity_window_for(preferred_workspace: Option<&str>) -> bool {
+    focus_antigravity_window_id(preferred_workspace).is_some()
+}
+
+/// Focus the Antigravity desktop window (preferring `preferred_workspace`) and return its X11 window ID.
+pub fn focus_antigravity_window_id(preferred_workspace: Option<&str>) -> Option<String> {
     let output = match Command::new("wmctrl").arg("-lx").output() {
         Ok(out) if out.status.success() => out,
-        _ => return false,
+        _ => return None,
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(win_id) = parse_antigravity_window_id(&stdout) else {
-        return false;
-    };
+    let win_id = parse_antigravity_window_id_for(&stdout, preferred_workspace)?;
 
-    matches!(
+    let ok = matches!(
         Command::new("wmctrl").args(["-ia", &win_id]).status(),
         Ok(status) if status.success()
-    )
+    );
+    if ok {
+        Some(win_id)
+    } else {
+        None
+    }
 }
 
 /// Extract the X11 window ID of an Antigravity window from `wmctrl -lx` output.
+#[cfg(test)]
 pub(crate) fn parse_antigravity_window_id(wmctrl_output: &str) -> Option<String> {
-    let mut fallback_id: Option<String> = None;
+    parse_antigravity_window_id_for(wmctrl_output, None)
+}
+
+/// Extract the X11 window ID of an Antigravity window from `wmctrl -lx` output,
+/// preferring a window whose title contains `preferred_workspace`.
+pub(crate) fn parse_antigravity_window_id_for(
+    wmctrl_output: &str,
+    preferred_workspace: Option<&str>,
+) -> Option<String> {
+    let mut class_matches: Vec<(String, String)> = Vec::new();
+    let mut title_matches: Vec<(String, String)> = Vec::new();
 
     for line in wmctrl_output.lines() {
         let mut fields = line.split_whitespace();
@@ -161,16 +184,322 @@ pub(crate) fn parse_antigravity_window_id(wmctrl_output: &str) -> Option<String>
         let title: String = fields.collect::<Vec<_>>().join(" ");
 
         let class_lower = wm_class.to_ascii_lowercase();
-        if class_lower.contains("antigravity") {
-            return Some(win_id.to_string());
+        let title_lower = title.to_ascii_lowercase();
+        let is_companion = class_lower.contains("agy-pets")
+            || title_lower.starts_with("agy-pets —")
+            || title_lower.starts_with("agy-pets quick")
+            || title_lower.starts_with("agy-pets activity")
+            || title_lower.starts_with("agy-pets switcher");
+        if is_companion {
+            continue;
         }
 
-        if fallback_id.is_none() && title.to_ascii_lowercase().contains("antigravity") {
-            fallback_id = Some(win_id.to_string());
+        if class_lower.contains("antigravity") {
+            class_matches.push((win_id.to_string(), title_lower));
+        } else if title_lower.contains("antigravity") {
+            title_matches.push((win_id.to_string(), title_lower));
         }
     }
 
-    fallback_id
+    let candidates = if !class_matches.is_empty() {
+        &class_matches
+    } else {
+        &title_matches
+    };
+
+    if let Some(ws) = preferred_workspace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        if let Some((win_id, _)) = candidates.iter().find(|(_, title)| title.contains(&ws)) {
+            return Some(win_id.clone());
+        }
+    }
+
+    candidates.first().map(|(win_id, _)| win_id.clone())
+}
+
+/// Parsed keyboard shortcut ready for X11 XTest injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyShortcut {
+    pub modifiers: Vec<&'static str>,
+    pub key: String,
+}
+
+/// Parse a human shortcut spec like `"ctrl+m"` or `"ctrl+shift+f5"` into X11 keysym names.
+pub fn parse_shortcut(spec: &str) -> Result<KeyShortcut, String> {
+    let tokens: Vec<&str> = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err("shortcut cannot be empty".to_string());
+    }
+
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    let mut key: Option<String> = None;
+
+    for (idx, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        let mapped_mod = match lower.as_str() {
+            "ctrl" | "control" => Some("Control_L"),
+            "shift" => Some("Shift_L"),
+            "alt" | "mod1" => Some("Alt_L"),
+            "super" | "meta" | "mod4" => Some("Super_L"),
+            _ => None,
+        };
+
+        if let Some(mod_sym) = mapped_mod {
+            if idx + 1 == tokens.len() {
+                return Err(format!("shortcut '{spec}' is missing a key after modifier '{token}'"));
+            }
+            if !modifiers.contains(&mod_sym) {
+                modifiers.push(mod_sym);
+            }
+        } else if idx + 1 != tokens.len() {
+            return Err(format!(
+                "unexpected non-modifier token '{token}' before end of shortcut '{spec}'"
+            ));
+        } else {
+            let normalized_key = normalize_keysym_name(token);
+            key = Some(normalized_key);
+        }
+    }
+
+    let key = key.ok_or_else(|| format!("shortcut '{spec}' must end with a non-modifier key"))?;
+    Ok(KeyShortcut { modifiers, key })
+}
+
+fn normalize_keysym_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            return ch.to_ascii_lowercase().to_string();
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (1..=12).contains(&num) {
+                return format!("F{num}");
+            }
+        }
+    }
+    match lower.as_str() {
+        "esc" | "escape" => "Escape".to_string(),
+        "enter" | "return" => "Return".to_string(),
+        "space" => "space".to_string(),
+        "tab" => "Tab".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+pub(crate) fn parse_x11_window_hex(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_end_matches(',');
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+pub(crate) fn parse_net_active_window_id(xprop_output: &str) -> Option<u64> {
+    for token in xprop_output.split_whitespace().rev() {
+        if let Some(id) = parse_x11_window_hex(token) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn wait_for_active_window(target_win_id: &str, max_wait: Duration) {
+    let Some(target_id) = parse_x11_window_hex(target_win_id) else {
+        thread::sleep(Duration::from_millis(80));
+        return;
+    };
+
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Ok(out) = Command::new("xprop")
+            .args(["-root", "_NET_ACTIVE_WINDOW"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if parse_net_active_window_id(&text) == Some(target_id) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Give Electron a short moment to route keyboard focus after WM activation.
+    thread::sleep(Duration::from_millis(80));
+}
+
+struct DlHandle(*mut c_void);
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::dlclose(self.0);
+            }
+        }
+    }
+}
+
+struct XDisplayGuard {
+    dpy: *mut c_void,
+    close_fn: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+impl Drop for XDisplayGuard {
+    fn drop(&mut self) {
+        if !self.dpy.is_null() {
+            unsafe {
+                (self.close_fn)(self.dpy);
+            }
+        }
+    }
+}
+
+unsafe fn load_dl_symbol<T>(handle: *mut c_void, name: &'static [u8]) -> Result<T, String> {
+    let ptr = libc::dlsym(handle, name.as_ptr().cast::<c_char>());
+    if ptr.is_null() {
+        let sym = std::str::from_utf8(&name[..name.len().saturating_sub(1)]).unwrap_or("?");
+        return Err(format!("missing X11 symbol '{sym}'"));
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+fn send_key_shortcut_xtest(shortcut: &KeyShortcut) -> Result<(), String> {
+    unsafe {
+        let x11_raw = libc::dlopen(
+            b"libX11.so.6\0".as_ptr().cast::<c_char>(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
+        if x11_raw.is_null() {
+            return Err("libX11.so.6 unavailable".to_string());
+        }
+        let x11 = DlHandle(x11_raw);
+
+        let xtst_raw = libc::dlopen(
+            b"libXtst.so.6\0".as_ptr().cast::<c_char>(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
+        if xtst_raw.is_null() {
+            return Err("libXtst.so.6 unavailable".to_string());
+        }
+        let xtst = DlHandle(xtst_raw);
+
+        let x_open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+            load_dl_symbol(x11.0, b"XOpenDisplay\0")?;
+        let x_close_display: unsafe extern "C" fn(*mut c_void) -> c_int =
+            load_dl_symbol(x11.0, b"XCloseDisplay\0")?;
+        let x_flush: unsafe extern "C" fn(*mut c_void) -> c_int =
+            load_dl_symbol(x11.0, b"XFlush\0")?;
+        let x_sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int =
+            load_dl_symbol(x11.0, b"XSync\0")?;
+        let x_string_to_keysym: unsafe extern "C" fn(*const c_char) -> c_ulong =
+            load_dl_symbol(x11.0, b"XStringToKeysym\0")?;
+        let x_keysym_to_keycode: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_uchar =
+            load_dl_symbol(x11.0, b"XKeysymToKeycode\0")?;
+        let xtest_fake_key_event: unsafe extern "C" fn(
+            *mut c_void,
+            c_uint,
+            c_int,
+            c_ulong,
+        ) -> c_int = load_dl_symbol(xtst.0, b"XTestFakeKeyEvent\0")?;
+
+        let dpy_raw = x_open_display(ptr::null());
+        if dpy_raw.is_null() {
+            return Err("XOpenDisplay returned null".to_string());
+        }
+        let dpy = XDisplayGuard {
+            dpy: dpy_raw,
+            close_fn: x_close_display,
+        };
+
+        let resolve_keycode = |sym_name: &str| -> Result<c_uint, String> {
+            let c_name = CString::new(sym_name)
+                .map_err(|_| format!("invalid keysym name '{sym_name}'"))?;
+            let keysym = x_string_to_keysym(c_name.as_ptr());
+            if keysym == 0 {
+                return Err(format!("unknown X11 keysym '{sym_name}'"));
+            }
+            let code = x_keysym_to_keycode(dpy.dpy, keysym);
+            if code == 0 {
+                return Err(format!("no X11 keycode mapped for '{sym_name}'"));
+            }
+            Ok(c_uint::from(code))
+        };
+
+        let mut mod_codes = Vec::with_capacity(shortcut.modifiers.len());
+        for m in &shortcut.modifiers {
+            mod_codes.push(resolve_keycode(m)?);
+        }
+        let key_code = resolve_keycode(&shortcut.key)?;
+
+        for &mc in &mod_codes {
+            xtest_fake_key_event(dpy.dpy, mc, 1, 0);
+        }
+        xtest_fake_key_event(dpy.dpy, key_code, 1, 0);
+        xtest_fake_key_event(dpy.dpy, key_code, 0, 0);
+        for &mc in mod_codes.iter().rev() {
+            xtest_fake_key_event(dpy.dpy, mc, 0, 0);
+        }
+
+        x_flush(dpy.dpy);
+        x_sync(dpy.dpy, 0);
+        Ok(())
+    }
+}
+
+/// Inject a keyboard shortcut (such as `"ctrl+m"`) on the active X11 display using XTest,
+/// falling back to `xdotool` if `libXtst` is unavailable.
+pub fn send_key_shortcut(spec: &str) -> Result<(), String> {
+    let shortcut = parse_shortcut(spec)?;
+    match send_key_shortcut_xtest(&shortcut) {
+        Ok(()) => Ok(()),
+        Err(xtest_err) => {
+            let status = Command::new("xdotool")
+                .args(["key", "--clearmodifiers", spec.trim()])
+                .status();
+            match status {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => Err(format!(
+                    "XTest failed ({xtest_err}); xdotool exited with {s}"
+                )),
+                Err(err) => Err(format!(
+                    "XTest failed ({xtest_err}); xdotool unavailable ({err})"
+                )),
+            }
+        }
+    }
+}
+
+/// Focus the Antigravity window and send its keyboard shortcut (e.g. `ctrl+m` for voice dictation).
+pub fn focus_antigravity_and_send_shortcut(
+    preferred_workspace: Option<&str>,
+    shortcut: &str,
+) -> Result<(), String> {
+    parse_shortcut(shortcut)?;
+    let win_id = focus_antigravity_window_id(preferred_workspace)
+        .ok_or_else(|| "Antigravity window not found".to_string())?;
+    wait_for_active_window(&win_id, Duration::from_millis(450));
+    send_key_shortcut(shortcut)
 }
 
 #[cfg(test)]
@@ -244,6 +573,52 @@ mod tests {
 
         let none_present = "0x05200007  0 firefox.Navigator host Mozilla Firefox\n";
         assert_eq!(parse_antigravity_window_id(none_present), None);
+
+        // Prefers matching workspace title and ignores agy-pets companion windows.
+        let multi = "\
+0x03a00001  0 agy-pets.Agy-pets        host agy-pets — 洛琪希
+0x04e00010  0 antigravity.Antigravity  host other-repo - Antigravity
+0x04e00022  0 antigravity.Antigravity  host agy-pets - Antigravity
+";
+        assert_eq!(
+            parse_antigravity_window_id_for(multi, Some("agy-pets")).as_deref(),
+            Some("0x04e00022")
+        );
+        assert_eq!(
+            parse_antigravity_window_id_for(multi, Some("missing-repo")).as_deref(),
+            Some("0x04e00010")
+        );
+    }
+
+    #[test]
+    fn parses_shortcuts_and_net_active_window_hex() {
+        assert_eq!(
+            parse_shortcut("ctrl+m").unwrap(),
+            KeyShortcut {
+                modifiers: vec!["Control_L"],
+                key: "m".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_shortcut("Ctrl + Shift + F5").unwrap(),
+            KeyShortcut {
+                modifiers: vec!["Control_L", "Shift_L"],
+                key: "F5".to_string(),
+            }
+        );
+        assert!(parse_shortcut("").is_err());
+        assert!(parse_shortcut("ctrl").is_err());
+        assert!(parse_shortcut("ctrl+m+k").is_err());
+
+        assert_eq!(
+            parse_net_active_window_id("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x4e00022"),
+            Some(0x04e0_0022)
+        );
+        assert_eq!(parse_x11_window_hex("0x04e00022"), Some(0x04e0_0022));
+        assert_eq!(
+            parse_net_active_window_id("_NET_ACTIVE_WINDOW(WINDOW): not found"),
+            None
+        );
     }
 
     #[test]

@@ -187,14 +187,48 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         termination_reason,
         fully_idle: raw.fully_idle,
         awaiting_user_input,
+        ls_address: None,
+        csrf_token: None,
+        project_id: None,
     })
+}
+
+/// Attach Antigravity `ConversationService` environment context (`ANTIGRAVITY_LS_ADDRESS`,
+/// `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_PROJECT_ID`) from the hook process environment.
+pub fn attach_antigravity_env(event: &mut HookEvent) {
+    attach_antigravity_env_from(event, |key| env::var(key).ok());
+}
+
+fn attach_antigravity_env_from<F>(event: &mut HookEvent, lookup: F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(addr) = lookup("ANTIGRAVITY_LS_ADDRESS")
+        .as_deref()
+        .and_then(|s| sanitize_path_text(s, MAX_PATH_CHARS))
+    {
+        event.ls_address = Some(addr);
+    }
+    if let Some(token) = lookup("ANTIGRAVITY_CSRF_TOKEN")
+        .as_deref()
+        .and_then(|s| sanitize_path_text(s, MAX_PATH_CHARS))
+    {
+        event.csrf_token = Some(token);
+    }
+    if let Some(proj) = lookup("ANTIGRAVITY_PROJECT_ID")
+        .as_deref()
+        .and_then(|s| sanitize_path_text(s, MAX_PATH_CHARS))
+    {
+        event.project_id = Some(proj);
+    }
 }
 
 /// Dispatch an in-memory JSON payload string to the companion socket (or auto-start the daemon).
 pub fn emit_payload_str(raw_json: &str, opts: &EmitOptions) -> EmitOutcome {
-    let Some(event) = parse_hook_payload(raw_json) else {
+    let Some(mut event) = parse_hook_payload(raw_json) else {
         return EmitOutcome::Ignored;
     };
+    attach_antigravity_env(&mut event);
 
     let Ok(bytes) = encode_message(&IpcMessage::HookEvent(event.clone())) else {
         return EmitOutcome::Ignored;
@@ -621,5 +655,40 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attaches_antigravity_env_fields_and_ignores_blank_or_multiline() {
+        let mut ev = parse_hook_payload(
+            r#"{"conversationId":"c-env","hookEventName":"SessionStart"}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.ls_address, None);
+        assert_eq!(ev.csrf_token, None);
+        assert_eq!(ev.project_id, None);
+
+        attach_antigravity_env_from(&mut ev, |key| match key {
+            "ANTIGRAVITY_LS_ADDRESS" => Some("  localhost:45678  ".to_string()),
+            "ANTIGRAVITY_CSRF_TOKEN" => Some("tok-123".to_string()),
+            "ANTIGRAVITY_PROJECT_ID" => Some("proj-abc".to_string()),
+            _ => None,
+        });
+        assert_eq!(ev.ls_address.as_deref(), Some("localhost:45678"));
+        assert_eq!(ev.csrf_token.as_deref(), Some("tok-123"));
+        assert_eq!(ev.project_id.as_deref(), Some("proj-abc"));
+
+        let mut ev_bad = parse_hook_payload(
+            r#"{"conversationId":"c-env2","hookEventName":"SessionStart"}"#,
+        )
+        .unwrap();
+        attach_antigravity_env_from(&mut ev_bad, |key| match key {
+            "ANTIGRAVITY_LS_ADDRESS" => Some("   ".to_string()),
+            "ANTIGRAVITY_CSRF_TOKEN" => Some("line1\nline2".to_string()),
+            "ANTIGRAVITY_PROJECT_ID" => Some("\r".to_string()),
+            _ => None,
+        });
+        assert_eq!(ev_bad.ls_address, None);
+        assert_eq!(ev_bad.csrf_token, None);
+        assert_eq!(ev_bad.project_id, None);
     }
 }

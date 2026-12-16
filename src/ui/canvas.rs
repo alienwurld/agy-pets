@@ -65,7 +65,7 @@ impl RectF {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DockButton {
     QuickPrompt,
-    Activity,
+    VoiceRecord,
     Menu,
 }
 
@@ -167,7 +167,7 @@ impl UiLayout {
                 w: seg_w,
                 h: self.dock.h,
             },
-            DockButton::Activity => RectF {
+            DockButton::VoiceRecord => RectF {
                 x: self.dock.x + seg_w,
                 y: self.dock.y,
                 w: seg_w,
@@ -191,7 +191,7 @@ impl UiLayout {
         if rel_x < seg_w {
             Some(DockButton::QuickPrompt)
         } else if rel_x < seg_w * 2.0 {
-            Some(DockButton::Activity)
+            Some(DockButton::VoiceRecord)
         } else {
             Some(DockButton::Menu)
         }
@@ -534,7 +534,7 @@ fn draw_floating_dock(cr: &Context, model: &RenderModel<'_>) {
     }
 
     // Vector icons for the 3 dock buttons.
-    for btn in [DockButton::QuickPrompt, DockButton::Activity, DockButton::Menu] {
+    for btn in [DockButton::QuickPrompt, DockButton::VoiceRecord, DockButton::Menu] {
         let rect = model.layout.dock_button_rect(btn);
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
@@ -553,7 +553,7 @@ fn draw_floating_dock(cr: &Context, model: &RenderModel<'_>) {
 
         match btn {
             DockButton::QuickPrompt => draw_compose_icon(cr, cx, cy),
-            DockButton::Activity => draw_waveform_icon(cr, cx, cy),
+            DockButton::VoiceRecord => draw_waveform_icon(cr, cx, cy),
             DockButton::Menu => draw_chevron_up_icon(cr, cx, cy),
         }
     }
@@ -737,7 +737,7 @@ mod tests {
         );
         assert_eq!(
             layout.dock_button_at(layout.dock.x + 69.0, layout.dock.y + 20.0),
-            Some(DockButton::Activity)
+            Some(DockButton::VoiceRecord)
         );
         assert_eq!(
             layout.dock_button_at(layout.dock.x + 125.0, layout.dock.y + 20.0),
@@ -808,7 +808,7 @@ mod tests {
                     pill_opacity: 1.0,
                     dock_opacity: 1.0,
                     pill_hovered: true,
-                    hovered_dock: Some(DockButton::Activity),
+                    hovered_dock: Some(DockButton::VoiceRecord),
                     pressed_dock: None,
                     active_dock: Some(DockButton::QuickPrompt),
                 },

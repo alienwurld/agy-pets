@@ -55,6 +55,12 @@ pub struct HookEvent {
     pub fully_idle: Option<bool>,
     #[serde(default)]
     pub awaiting_user_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ls_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csrf_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 impl HookEvent {

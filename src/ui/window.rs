@@ -1,7 +1,10 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use agy_pets::config::{save_config, AppConfig, WindowPosition};
@@ -25,12 +28,12 @@ use crate::ui::canvas::{
 use crate::ui::gaze::{GazeDirection, GazeTracker};
 use crate::ui::menu::{self, MenuAction, MenuSnapshot, PetMenuItem, QuickPopover};
 use crate::ui::quick_chat::{
-    DispatchBackend, PromptContext, PromptDispatcher, QuickChatAction, QuickChatPopover,
-    QuickChatSnapshot,
+    PromptContext, PromptDispatcher, QuickChatAction, QuickChatPopover, QuickChatSnapshot,
 };
 use crate::ui::wander::IdleWander;
 
 const DRAG_THRESHOLD_PX: f64 = 4.0;
+const CLICK_MAX_DURATION: Duration = Duration::from_millis(400);
 const DRAG_DIR_THRESHOLD_PX: f64 = 1.2;
 const DRAG_STILL_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_MARGIN_PX: i32 = 48;
@@ -78,7 +81,15 @@ pub struct WindowOptions {
 struct PressGesture {
     start_root: (f64, f64),
     start_win: (i32, i32),
+    pressed_at: Instant,
     target: Option<HitTarget>,
+}
+
+fn is_immediate_click(gesture: PressGesture, release_root: (f64, f64), now: Instant) -> bool {
+    let dist = (release_root.0 - gesture.start_root.0)
+        .hypot(release_root.1 - gesture.start_root.1);
+    dist < DRAG_THRESHOLD_PX
+        && now.saturating_duration_since(gesture.pressed_at) <= CLICK_MAX_DURATION
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -166,11 +177,11 @@ impl ActivePopover {
         }
     }
 
-    fn dock_button(&self) -> DockButton {
+    fn dock_button(&self) -> Option<DockButton> {
         match self {
-            Self::QuickChat(_) => DockButton::QuickPrompt,
-            Self::Activity(_) => DockButton::Activity,
-            Self::Menu(_) => DockButton::Menu,
+            Self::QuickChat(_) => Some(DockButton::QuickPrompt),
+            Self::Activity(_) => None,
+            Self::Menu(_) => Some(DockButton::Menu),
         }
     }
 
@@ -250,7 +261,10 @@ struct CompanionRuntime {
     active_popover: Option<ActivePopover>,
     last_popover_closed: Option<(PopoverKind, Instant)>,
     popover_auto_close_timer: Option<glib::SourceId>,
-    prompt_dispatcher: Rc<PromptDispatcher>,
+    prompt_dispatcher: Arc<PromptDispatcher>,
+    ls_address: Option<String>,
+    csrf_token: Option<String>,
+    project_id: Option<String>,
 
     position_save_timer: Option<glib::SourceId>,
     pending_position_save: bool,
@@ -507,7 +521,10 @@ pub fn run_pet_window(
         active_popover: None,
         last_popover_closed: None,
         popover_auto_close_timer: None,
-        prompt_dispatcher: Rc::new(PromptDispatcher::default_chain()),
+        prompt_dispatcher: Arc::new(PromptDispatcher::default_chain()),
+        ls_address: env_non_empty("ANTIGRAVITY_LS_ADDRESS"),
+        csrf_token: env_non_empty("ANTIGRAVITY_CSRF_TOKEN"),
+        project_id: env_non_empty("ANTIGRAVITY_PROJECT_ID"),
         position_save_timer: None,
         pending_position_save: false,
         user_drag_moved: false,
@@ -605,7 +622,7 @@ pub fn run_pet_window(
                     pill_hovered: rt.pill_hovered,
                     hovered_dock: rt.hovered_dock,
                     pressed_dock: rt.pressed_dock,
-                    active_dock: rt.active_popover.as_ref().map(ActivePopover::dock_button),
+                    active_dock: rt.active_popover.as_ref().and_then(ActivePopover::dock_button),
                 },
             );
             glib::Propagation::Stop
@@ -734,6 +751,7 @@ pub fn run_pet_window(
             gesture_press.set(Some(PressGesture {
                 start_root: event.root(),
                 start_win,
+                pressed_at: Instant::now(),
                 target,
             }));
             if changed_draw {
@@ -900,6 +918,7 @@ pub fn run_pet_window(
             let (lx, ly) = event.position();
             let now = Instant::now();
             let mut should_focus_agy = false;
+            let mut should_trigger_voice = false;
             let mut toggle_popover_kind: Option<PopoverKind> = None;
             let mut should_sync = false;
             let mut should_draw = false;
@@ -916,8 +935,11 @@ pub fn run_pet_window(
                 if release_target == gesture.target {
                     match release_target {
                         Some(HitTarget::Sprite) => {
-                            trigger_click_reaction(&mut rt, now);
-                            should_sync = true;
+                            if is_immediate_click(gesture, event.root(), now) {
+                                should_focus_agy = true;
+                                trigger_click_reaction(&mut rt, now);
+                                should_sync = true;
+                            }
                         }
                         Some(HitTarget::StatusPill) => {
                             if rt.last_view.active_sessions > 1 {
@@ -930,8 +952,8 @@ pub fn run_pet_window(
                         Some(HitTarget::Dock(DockButton::QuickPrompt)) => {
                             toggle_popover_kind = Some(PopoverKind::QuickChat);
                         }
-                        Some(HitTarget::Dock(DockButton::Activity)) => {
-                            toggle_popover_kind = Some(PopoverKind::Activity);
+                        Some(HitTarget::Dock(DockButton::VoiceRecord)) => {
+                            should_trigger_voice = true;
                         }
                         Some(HitTarget::Dock(DockButton::Menu)) => {
                             toggle_popover_kind = Some(PopoverKind::Menu);
@@ -944,8 +966,15 @@ pub fn run_pet_window(
             if let Some(kind) = toggle_popover_kind {
                 toggle_popover(&runtime_release, &win_release, &area_release, kind);
             }
+            if should_trigger_voice {
+                trigger_antigravity_voice(&runtime_release, &win_release, &area_release);
+            }
             if should_focus_agy {
-                let _ = x11::focus_antigravity_window();
+                let preferred_workspace = runtime_release
+                    .borrow()
+                    .state_machine
+                    .active_workspace_name();
+                let _ = x11::focus_antigravity_window_for(preferred_workspace.as_deref());
             }
             if should_sync {
                 sync_runtime(&runtime_release, &win_release, &area_release);
@@ -1015,6 +1044,15 @@ pub fn run_pet_window(
                     rt.wander.pause_and_reset(now);
                     rt.gaze_tracker.reset();
                     rt.active_gaze = None;
+                    if let Some(addr) = ev.ls_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        rt.ls_address = Some(addr.to_string());
+                    }
+                    if let Some(token) = ev.csrf_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        rt.csrf_token = Some(token.to_string());
+                    }
+                    if let Some(proj) = ev.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        rt.project_id = Some(proj.to_string());
+                    }
                     rt.state_machine.apply_event(ev, now);
                     let refresh_activity =
                         matches!(rt.active_popover, Some(ActivePopover::Activity(_)));
@@ -1125,6 +1163,13 @@ fn build_prompt_context(rt: &CompanionRuntime) -> PromptContext {
     PromptContext {
         workspace_dir: rt.state_machine.active_workspace_path(),
         conversation_id: rt.last_view.focused_session_id.clone(),
+        project_id: rt
+            .state_machine
+            .active_project_id()
+            .or_else(|| rt.project_id.clone()),
+        ls_address: rt.ls_address.clone(),
+        csrf_token: rt.csrf_token.clone(),
+        model: rt.config.quick_prompt_model.clone(),
         agy_cli_path: rt.config.resolved_agy_cli_path(),
         bridge_socket: rt.config.resolved_prompt_bridge_socket(),
     }
@@ -1357,113 +1402,251 @@ fn handle_quick_chat_action(
 ) {
     match action {
         QuickChatAction::FocusAntigravity => {
+            let preferred_workspace = runtime_rc.borrow().state_machine.active_workspace_name();
             close_active_popover(runtime_rc, window, drawing_area);
-            let _ = x11::focus_antigravity_window();
+            let _ = x11::focus_antigravity_window_for(preferred_workspace.as_deref());
         }
         QuickChatAction::Submit(raw_prompt) => {
-            let (ctx, dispatcher) = {
-                let rt = runtime_rc.borrow();
-                (build_prompt_context(&rt), Rc::clone(&rt.prompt_dispatcher))
-            };
-
-            let preferred = dispatcher.preferred_backend(&ctx);
-            if preferred == DispatchBackend::ClipboardFocus {
-                close_active_popover(runtime_rc, window, drawing_area);
+            let trimmed = raw_prompt.trim().to_string();
+            if trimmed.is_empty() {
+                return;
             }
 
-            let result = dispatcher.dispatch(&raw_prompt, &ctx);
-            let now = Instant::now();
+            let (ctx, dispatcher, open_quick_chat) = {
+                let rt = runtime_rc.borrow();
+                let pop = match rt.active_popover.as_ref() {
+                    Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
+                    _ => None,
+                };
+                (
+                    build_prompt_context(&rt),
+                    Arc::clone(&rt.prompt_dispatcher),
+                    pop,
+                )
+            };
 
-            match result {
-                Ok(outcome) => {
-                    let trimmed = raw_prompt.trim();
-                    let (open_quick_chat, should_schedule_close) = {
-                        let mut rt = runtime_rc.borrow_mut();
-                        rt.state_machine.record_local_activity(
-                            format!("Prompt: {}", truncate_chars(trimmed, 64)),
-                            ActivityKind::Prompt,
-                            now,
+            if let Some(pop) = open_quick_chat {
+                pop.set_sending(true);
+            }
+
+            let rt_weak = Rc::downgrade(runtime_rc);
+            let win_done = window.clone();
+            let area_done = drawing_area.clone();
+            let prompt_for_log = trimmed.clone();
+
+            run_in_background(
+                move || dispatcher.dispatch(&trimmed, &ctx),
+                move |result| {
+                    if let Some(runtime) = rt_weak.upgrade() {
+                        finish_quick_chat_submit(
+                            &runtime,
+                            &win_done,
+                            &area_done,
+                            &prompt_for_log,
+                            result,
                         );
-                        if rt.last_view.is_idle {
-                            start_reaction(
-                                &mut rt,
-                                AnimationState::Waving,
-                                SWITCH_GREET_DURATION,
-                                now,
-                            );
-                        }
-                        rt.transient_status = Some((
-                            "Quick Prompt".to_string(),
-                            outcome.message.clone(),
-                            now + TRANSIENT_STATUS_DURATION,
-                        ));
-                        let quick_chat = match rt.active_popover.as_ref() {
-                            Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
-                            _ => None,
-                        };
-                        let close_later = outcome.backend != DispatchBackend::ClipboardFocus
-                            && quick_chat.is_some();
-                        (quick_chat, close_later)
-                    };
-
-                    if outcome.backend == DispatchBackend::ClipboardFocus {
-                        close_active_popover(runtime_rc, window, drawing_area);
-                        sync_runtime(runtime_rc, window, drawing_area);
-                    } else {
-                        if let Some(pop) = open_quick_chat {
-                            pop.show_feedback(true, &outcome.message, true);
-                        }
-                        sync_runtime(runtime_rc, window, drawing_area);
-
-                        if should_schedule_close {
-                            let mut rt = runtime_rc.borrow_mut();
-                            if let Some(old) = rt.popover_auto_close_timer.take() {
-                                old.remove();
-                            }
-                            let rt_weak = Rc::downgrade(runtime_rc);
-                            let win_timer = window.clone();
-                            let area_timer = drawing_area.clone();
-                            let id = glib::timeout_add_local_once(
-                                QUICK_CHAT_AUTO_CLOSE_DELAY,
-                                move || {
-                                    let Some(runtime) = rt_weak.upgrade() else {
-                                        return;
-                                    };
-                                    runtime.borrow_mut().popover_auto_close_timer = None;
-                                    close_popover_of_kind(
-                                        &runtime,
-                                        &win_timer,
-                                        &area_timer,
-                                        PopoverKind::QuickChat,
-                                    );
-                                },
-                            );
-                            rt.popover_auto_close_timer = Some(id);
-                        }
                     }
+                },
+            );
+        }
+    }
+}
+
+fn finish_quick_chat_submit(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+    trimmed_prompt: &str,
+    result: Result<crate::ui::quick_chat::DispatchOutcome, String>,
+) {
+    let now = Instant::now();
+    match result {
+        Ok(outcome) => {
+            let (open_quick_chat, should_schedule_close) = {
+                let mut rt = runtime_rc.borrow_mut();
+                rt.state_machine.record_local_activity(
+                    format!("Prompt: {}", truncate_chars(trimmed_prompt, 64)),
+                    ActivityKind::Prompt,
+                    now,
+                );
+                if rt.last_view.is_idle {
+                    start_reaction(
+                        &mut rt,
+                        AnimationState::Waving,
+                        SWITCH_GREET_DURATION,
+                        now,
+                    );
                 }
-                Err(err) => {
-                    let open_quick_chat = {
-                        let rt = runtime_rc.borrow();
-                        match rt.active_popover.as_ref() {
-                            Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
-                            _ => None,
-                        }
+                rt.transient_status = Some((
+                    "Quick Prompt".to_string(),
+                    outcome.message.clone(),
+                    now + TRANSIENT_STATUS_DURATION,
+                ));
+                let quick_chat = match rt.active_popover.as_ref() {
+                    Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
+                    _ => None,
+                };
+                let close_later = quick_chat.is_some();
+                (quick_chat, close_later)
+            };
+
+            if let Some(pop) = open_quick_chat {
+                pop.set_sending(false);
+                pop.show_feedback(true, &outcome.message, true);
+            }
+            sync_runtime(runtime_rc, window, drawing_area);
+
+            if should_schedule_close {
+                let mut rt = runtime_rc.borrow_mut();
+                if let Some(old) = rt.popover_auto_close_timer.take() {
+                    old.remove();
+                }
+                let rt_weak = Rc::downgrade(runtime_rc);
+                let win_timer = window.clone();
+                let area_timer = drawing_area.clone();
+                let id = glib::timeout_add_local_once(QUICK_CHAT_AUTO_CLOSE_DELAY, move || {
+                    let Some(runtime) = rt_weak.upgrade() else {
+                        return;
                     };
-                    if let Some(pop) = open_quick_chat {
-                        pop.show_feedback(false, &err, false);
-                    } else {
-                        runtime_rc.borrow_mut().transient_status = Some((
-                            "Quick Prompt".to_string(),
-                            err,
-                            now + TRANSIENT_STATUS_DURATION,
-                        ));
-                        sync_runtime(runtime_rc, window, drawing_area);
-                    }
+                    runtime.borrow_mut().popover_auto_close_timer = None;
+                    close_popover_of_kind(
+                        &runtime,
+                        &win_timer,
+                        &area_timer,
+                        PopoverKind::QuickChat,
+                    );
+                });
+                rt.popover_auto_close_timer = Some(id);
+            }
+        }
+        Err(err) => {
+            let open_quick_chat = {
+                let rt = runtime_rc.borrow();
+                match rt.active_popover.as_ref() {
+                    Some(ActivePopover::QuickChat(pop)) => Some(pop.clone()),
+                    _ => None,
                 }
+            };
+            if let Some(pop) = open_quick_chat {
+                pop.set_sending(false);
+                pop.show_feedback(false, &err, false);
+            } else {
+                runtime_rc.borrow_mut().transient_status = Some((
+                    "Quick Prompt".to_string(),
+                    err,
+                    now + TRANSIENT_STATUS_DURATION,
+                ));
+                sync_runtime(runtime_rc, window, drawing_area);
             }
         }
     }
+}
+
+fn trigger_antigravity_voice(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+) {
+    close_active_popover(runtime_rc, window, drawing_area);
+
+    let (preferred_workspace, shortcut) = {
+        let now = Instant::now();
+        let mut rt = runtime_rc.borrow_mut();
+        let ws = rt.state_machine.active_workspace_name();
+        let shortcut = rt.config.resolved_voice_shortcut();
+        rt.transient_status = Some((
+            "Voice Input".to_string(),
+            "Opening in Antigravity...".to_string(),
+            now + TRANSIENT_STATUS_DURATION,
+        ));
+        (ws, shortcut)
+    };
+    sync_runtime(runtime_rc, window, drawing_area);
+
+    let rt_weak = Rc::downgrade(runtime_rc);
+    let win_done = window.clone();
+    let area_done = drawing_area.clone();
+    let shortcut_label = shortcut.clone();
+
+    run_in_background(
+        move || {
+            x11::focus_antigravity_and_send_shortcut(preferred_workspace.as_deref(), &shortcut)
+        },
+        move |result| {
+            if let Some(runtime) = rt_weak.upgrade() {
+                let now = Instant::now();
+                {
+                    let mut rt = runtime.borrow_mut();
+                    match result {
+                        Ok(()) => {
+                            rt.state_machine.record_local_activity(
+                                format!("Triggered voice input ({shortcut_label})"),
+                                ActivityKind::Prompt,
+                                now,
+                            );
+                            rt.transient_status = Some((
+                                "Voice Input".to_string(),
+                                format!("Triggered in Antigravity ({shortcut_label})"),
+                                now + TRANSIENT_STATUS_DURATION,
+                            ));
+                        }
+                        Err(err) => {
+                            rt.transient_status = Some((
+                                "Voice Input".to_string(),
+                                err,
+                                now + TRANSIENT_STATUS_DURATION,
+                            ));
+                        }
+                    }
+                }
+                sync_runtime(&runtime, &win_done, &area_done);
+            }
+        },
+    );
+}
+
+thread_local! {
+    static MAIN_DISPATCH_CALLBACKS: RefCell<HashMap<u64, Box<dyn FnOnce()>>> =
+        RefCell::new(HashMap::new());
+    static MAIN_DISPATCH_NEXT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+fn run_in_background<T, Work, Done>(work: Work, on_done: Done)
+where
+    T: Send + 'static,
+    Work: FnOnce() -> T + Send + 'static,
+    Done: FnOnce(T) + 'static,
+{
+    let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let id = MAIN_DISPATCH_NEXT_ID.with(|cell| {
+        let next = cell.get();
+        cell.set(next.wrapping_add(1));
+        next
+    });
+    MAIN_DISPATCH_CALLBACKS.with(|map| {
+        let slot_for_cb = Arc::clone(&result_slot);
+        map.borrow_mut().insert(
+            id,
+            Box::new(move || {
+                if let Some(val) = slot_for_cb.lock().ok().and_then(|mut g| g.take()) {
+                    on_done(val);
+                }
+            }),
+        );
+    });
+
+    thread::spawn(move || {
+        let out = work();
+        if let Ok(mut guard) = result_slot.lock() {
+            *guard = Some(out);
+        }
+        glib::MainContext::default().invoke(move || {
+            let cb = MAIN_DISPATCH_CALLBACKS.with(|map| map.borrow_mut().remove(&id));
+            if let Some(cb) = cb {
+                cb();
+            }
+        });
+    });
 }
 
 fn handle_activity_action(
@@ -1479,8 +1662,9 @@ fn handle_activity_action(
             schedule_activity_refresh(runtime_rc, window, drawing_area);
         }
         ActivityAction::FocusAntigravity => {
+            let preferred_workspace = runtime_rc.borrow().state_machine.active_workspace_name();
             close_active_popover(runtime_rc, window, drawing_area);
-            let _ = x11::focus_antigravity_window();
+            let _ = x11::focus_antigravity_window_for(preferred_workspace.as_deref());
         }
         ActivityAction::OpenQuickPrompt => {
             close_active_popover(runtime_rc, window, drawing_area);
@@ -1638,6 +1822,16 @@ fn apply_menu_action(
             if has_popover {
                 schedule_menu_refresh(runtime_rc, window, drawing_area);
             }
+        }
+        MenuAction::OpenActivity => {
+            close_active_popover(runtime_rc, window, drawing_area);
+            runtime_rc.borrow_mut().last_popover_closed = None;
+            let rt_open = Rc::clone(runtime_rc);
+            let win_open = window.clone();
+            let area_open = drawing_area.clone();
+            glib::idle_add_local_once(move || {
+                toggle_popover(&rt_open, &win_open, &area_open, PopoverKind::Activity);
+            });
         }
         MenuAction::ReloadPets => {
             if let Err(err) = reload_pets_live(runtime_rc, window, drawing_area) {
@@ -2635,6 +2829,13 @@ fn apply_input_shape_if_needed(
     }
 }
 
+fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+}
+
 fn is_debug_enabled() -> bool {
     env::var("AGY_PETS_DEBUG")
         .map(|val| matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -2742,5 +2943,32 @@ mod tests {
         assert_eq!(k1, input_shape_key(1, false, false));
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn immediate_click_rejects_drag_distance_and_long_hold() {
+        let t0 = Instant::now();
+        let gesture = PressGesture {
+            start_root: (100.0, 200.0),
+            start_win: (50, 50),
+            pressed_at: t0,
+            target: Some(HitTarget::Sprite),
+        };
+
+        assert!(is_immediate_click(
+            gesture,
+            (101.5, 201.0),
+            t0 + Duration::from_millis(120)
+        ));
+        assert!(!is_immediate_click(
+            gesture,
+            (104.0, 200.0),
+            t0 + Duration::from_millis(80)
+        ));
+        assert!(!is_immediate_click(
+            gesture,
+            (100.0, 200.0),
+            t0 + CLICK_MAX_DURATION + Duration::from_millis(1)
+        ));
     }
 }

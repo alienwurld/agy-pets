@@ -13,7 +13,7 @@ fi
 BIN_DIR="${HOME}/.local/bin"
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/agy-pets"
 DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/agy-pets"
-GITHUB_REPO="${AGY_PETS_REPO:-alienworld1/agy-pets}"
+GITHUB_REPO="${AGY_PETS_REPO:-alienwurld/agy-pets}"
 VERSION="${AGY_PETS_VERSION:-latest}"
 RELEASE_URL_OVERRIDE="${AGY_PETS_RELEASE_URL:-}"
 FROM_RELEASE=false
@@ -35,7 +35,7 @@ agy-pets installer
 
 USAGE:
   # Prebuilt binary install (no Rust required):
-  curl -fsSL https://github.com/alienworld1/agy-pets/releases/latest/download/install.sh | bash
+  curl -fsSL https://github.com/alienwurld/agy-pets/releases/latest/download/install.sh | bash
 
   # Local source or extracted release tarball install:
   ./scripts/install.sh [OPTIONS]
@@ -54,7 +54,7 @@ OPTIONS:
   -h, --help            Show this help text
 
 ENVIRONMENT:
-  AGY_PETS_REPO         GitHub owner/repo (default: alienworld1/agy-pets)
+  AGY_PETS_REPO         GitHub owner/repo (default: alienwurld/agy-pets)
   AGY_PETS_VERSION      Release tag override (default: latest)
   AGY_PETS_RELEASE_URL  Override base download URL for release artifacts
 EOF

@@ -31,7 +31,7 @@
 ### Build & Install Locally
 
 ```bash
-git clone https://github.com/alienworld1/agy-pets.git
+git clone https://github.com/alienwurld/agy-pets.git
 cd agy-pets
 ./scripts/install.sh
 ```

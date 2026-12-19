@@ -15,16 +15,16 @@ Your companion sits transparently on your desktop, reacts in real time as Antigr
 Works on **Linux (`x86_64` / `aarch64`) on X11** (or XWayland) with GTK3 (included on most Linux desktops). Optional `wmctrl` and `xprop` enable clicking the pet to focus Antigravity.
 
 ```bash
-curl -fsSL https://github.com/alienworld1/agy-pets/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/alienwurld/agy-pets/releases/latest/download/install.sh | bash
 ```
 
 This installs `agy-pets`, the bundled **Gemini-tan** pet, and the Antigravity plugin into `~/.gemini/config/plugins/agy-pets`.
 
 - Make sure `~/.local/bin` is on your `PATH`: `export PATH="$HOME/.local/bin:$PATH"`
 - Toggle the plugin anytime in Antigravity under **Customizations → Plugins → Antigravity Pets** (restart Antigravity once after first install if needed).
-- Manual tarballs are available on [GitHub Releases](https://github.com/alienworld1/agy-pets/releases). To uninstall:
+- Manual tarballs are available on [GitHub Releases](https://github.com/alienwurld/agy-pets/releases). To uninstall:
   ```bash
-  curl -fsSL https://github.com/alienworld1/agy-pets/releases/latest/download/install.sh | bash -s -- --uninstall
+  curl -fsSL https://github.com/alienwurld/agy-pets/releases/latest/download/install.sh | bash -s -- --uninstall
   ```
 
 Want to build from source? See [docs/development.md](docs/development.md).

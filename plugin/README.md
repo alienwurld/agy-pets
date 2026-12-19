@@ -19,7 +19,7 @@ Hooks invoke the lightweight `agy-pets-emit` binary (zero GTK linkage, fast NDJS
 ### Prebuilt Release Install (Recommended — No Rust Required)
 
 ```bash
-curl -fsSL https://github.com/alienworld1/agy-pets/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/alienwurld/agy-pets/releases/latest/download/install.sh | bash
 ```
 
 This downloads and verifies the prebuilt Linux binaries (`agy-pets` and `agy-pets-emit`), installs them into `~/.local/bin/`, copies the bundled **Gemini-tan** pet into `~/.local/share/agy-pets/pets/gemini-tan/`, and installs this plugin into `~/.gemini/config/plugins/agy-pets`.

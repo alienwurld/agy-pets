@@ -3,7 +3,7 @@ name = "agy-pets"
 version = "0.1.2"
 edition = "2021"
 readme = "README.md"
-repository = "https://github.com/alienworld1/agy-pets"
+repository = "https://github.com/alienwurld/agy-pets"
 description = "Lightweight native Linux desktop companion for Google Antigravity with Codex pet compatibility"
 
 [[bin]]

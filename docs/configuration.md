@@ -22,7 +22,7 @@
 
 ### Manual Tarball Install
 
-Download `agy-pets-linux-x86_64.tar.gz` or `agy-pets-linux-aarch64.tar.gz` from [GitHub Releases](https://github.com/alienworld1/agy-pets/releases), extract it, and either:
+Download `agy-pets-linux-x86_64.tar.gz` or `agy-pets-linux-aarch64.tar.gz` from [GitHub Releases](https://github.com/alienwurld/agy-pets/releases), extract it, and either:
 
 - Run `./agy-pets/scripts/install.sh` to install binaries, bundled `gemini-tan`, and the Antigravity plugin, or
 - Run `./agy-pets/bin/agy-pets` directly in place (it automatically discovers `./agy-pets/pets/gemini-tan`).
@@ -98,6 +98,6 @@ pet_dirs = ["~/.config/agy-pets/pets", "~/.codex/pets"]
 - `AGY_PETS_AUTO_START` — `0`/`false` or `1`/`true` to override `auto_start_from_hooks`
 - `AGY_CLI_PATH` — override `agy` CLI executable path
 - `AGY_PETS_BRIDGE_SOCKET` — override local prompt bridge socket path
-- `AGY_PETS_REPO` — GitHub `owner/repo` used by `scripts/install.sh` (default: `alienworld1/agy-pets`)
+- `AGY_PETS_REPO` — GitHub `owner/repo` used by `scripts/install.sh` (default: `alienwurld/agy-pets`)
 - `AGY_PETS_VERSION` — release tag override used by `scripts/install.sh` (default: `latest`)
 - `AGY_PETS_RELEASE_URL` — base download URL override used by `scripts/install.sh`

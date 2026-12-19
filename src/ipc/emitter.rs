@@ -47,6 +47,8 @@ struct RawHookPayload {
     workspace_paths: Option<Vec<String>>,
     cwd: Option<String>,
     last_user_input: Option<String>,
+    conversation_title: Option<String>,
+    title: Option<String>,
     tool_call: Option<RawToolCall>,
     error: Option<String>,
     termination_reason: Option<String>,
@@ -149,6 +151,12 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         .as_deref()
         .and_then(|s| compact_text(s, MAX_TEXT_CHARS));
 
+    let conversation_title = raw
+        .conversation_title
+        .as_deref()
+        .or(raw.title.as_deref())
+        .and_then(|s| compact_text(s, MAX_TEXT_CHARS));
+
     let (tool_name, tool_target, awaiting_user_input) = match raw.tool_call {
         Some(tc) => {
             let name = tc
@@ -190,6 +198,7 @@ pub fn parse_hook_payload(raw_json: &str) -> Option<HookEvent> {
         ls_address: None,
         csrf_token: None,
         project_id: None,
+        conversation_title,
     })
 }
 
@@ -464,12 +473,25 @@ mod tests {
         let pre_inv = r#"{
             "conversationId": "conv-1",
             "lastUserInput": "Fix the\nfailing test",
+            "conversationTitle": "  Fix failing\n  test  ",
             "hookEventName": "PreInvocation"
         }"#;
         let ev = parse_hook_payload(pre_inv).unwrap();
         assert_eq!(ev.kind, HookEventKind::PreInvocation);
         assert_eq!(ev.last_user_input.as_deref(), Some("Fix the failing test"));
+        assert_eq!(ev.conversation_title.as_deref(), Some("Fix failing test"));
         assert!(ev.should_auto_start());
+
+        let title_fallback = r#"{
+            "conversationId": "conv-2",
+            "title": "  Short   Task Title  ",
+            "hookEventName": "SessionStart"
+        }"#;
+        let ev_title = parse_hook_payload(title_fallback).unwrap();
+        assert_eq!(
+            ev_title.conversation_title.as_deref(),
+            Some("Short Task Title")
+        );
 
         // Giant write_file Content must NOT leak into tool_target; Path takes priority.
         let huge_content = "x".repeat(50_000);

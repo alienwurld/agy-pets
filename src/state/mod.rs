@@ -63,6 +63,7 @@ pub struct SessionSummary {
 pub struct PetViewState {
     pub animation: AnimationState,
     pub task_title: Option<String>,
+    pub project_name: Option<String>,
     pub subtitle: Option<String>,
     pub active_sessions: usize,
     pub focused_session_id: Option<String>,
@@ -154,8 +155,12 @@ impl StateMachine {
                 session.project_id = Some(proj_id);
             }
 
-            if let Some(user_input) = event_user_input.as_ref() {
-                session.task_title = Some(user_input.clone());
+            if let Some(title) = event
+                .conversation_title
+                .as_deref()
+                .and_then(normalize_single_line)
+            {
+                session.task_title = Some(title);
             }
 
             let (entry_kind, entry_summary) = match event.kind {
@@ -402,6 +407,7 @@ impl StateMachine {
             Some((id, session)) => PetViewState {
                 animation: session.animation,
                 task_title: session.task_title.clone(),
+                project_name: session.project_name.clone(),
                 subtitle: Some(session.subtitle.clone()),
                 active_sessions,
                 focused_session_id: Some(id.to_string()),
@@ -410,6 +416,7 @@ impl StateMachine {
             None => PetViewState {
                 animation: self.default_animation,
                 task_title: None,
+                project_name: None,
                 subtitle: None,
                 active_sessions: 0,
                 focused_session_id: None,
@@ -487,6 +494,66 @@ impl StateMachine {
         } else {
             false
         }
+    }
+
+    /// Update a tracked session's authoritative task title (`annotations.title`).
+    /// Returns `true` if the session existed and its stored title changed.
+    pub fn set_conversation_title(&mut self, conversation_id: &str, title: &str) -> bool {
+        let Some(conv_id) = normalize_single_line(conversation_id) else {
+            return false;
+        };
+        let Some(normalized_title) = normalize_single_line(title) else {
+            return false;
+        };
+        let Some(session) = self.sessions.get_mut(&conv_id) else {
+            return false;
+        };
+        if session.task_title.as_deref() == Some(normalized_title.as_str()) {
+            return false;
+        }
+        session.task_title = Some(normalized_title);
+        true
+    }
+
+    /// Return `true` if the tracked session already has an authoritative task title.
+    pub fn session_has_title(&self, conversation_id: &str) -> bool {
+        let Some(conv_id) = normalize_single_line(conversation_id) else {
+            return false;
+        };
+        self.sessions
+            .get(&conv_id)
+            .is_some_and(|s| s.task_title.is_some())
+    }
+
+    /// Return the workspace project name stored for a specific session.
+    pub fn session_project_name(&self, conversation_id: &str) -> Option<String> {
+        let conv_id = normalize_single_line(conversation_id)?;
+        self.sessions
+            .get(&conv_id)
+            .and_then(|s| s.project_name.clone())
+    }
+
+    /// Return `true` if any session other than `conversation_id` already owns `title`.
+    pub fn is_title_owned_by_other_session(&self, conversation_id: &str, title: &str) -> bool {
+        let Some(conv_id) = normalize_single_line(conversation_id) else {
+            return false;
+        };
+        let Some(normalized_title) = normalize_single_line(title) else {
+            return false;
+        };
+        self.sessions
+            .iter()
+            .any(|(id, s)| id != &conv_id && s.task_title.as_deref() == Some(normalized_title.as_str()))
+    }
+
+    /// Return the number of currently active sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.active).count()
+    }
+
+    /// Return the currently focused session ID, if any.
+    pub fn focused_session_id(&self) -> Option<&str> {
+        self.focused_session_id.as_deref()
     }
 
     /// Return the workspace directory path of the focused (or most recently updated) session.
@@ -625,6 +692,7 @@ mod tests {
             ls_address: None,
             csrf_token: None,
             project_id: None,
+            conversation_title: None,
         }
     }
 
@@ -653,15 +721,21 @@ mod tests {
         assert_eq!(v.animation, AnimationState::Idle);
         assert!(v.is_idle);
 
-        // PreInvocation -> Running ("Thinking...")
+        // PreInvocation -> Running ("Thinking...") — raw last_user_input must NOT become task_title.
         let t1 = t0 + Duration::from_secs(3);
         let mut pre_inv = event(HookEventKind::PreInvocation, "c1");
         pre_inv.last_user_input = Some("  Implement\n  milestone 2  ".to_string());
         let v = sm.apply_event(pre_inv, t1);
         assert_eq!(v.animation, AnimationState::Running);
-        assert_eq!(v.task_title.as_deref(), Some("Implement milestone 2"));
+        assert_eq!(v.task_title, None);
+        assert_eq!(v.project_name.as_deref(), Some("agy-pets"));
         assert_eq!(v.subtitle.as_deref(), Some("Thinking..."));
         assert_eq!(v.active_sessions, 1);
+        assert!(sm.set_conversation_title("c1", "Implement Milestone 2"));
+        assert_eq!(
+            sm.view_state().task_title.as_deref(),
+            Some("Implement Milestone 2")
+        );
 
         // PreToolUse(read_file) -> Review ("Reading main.rs")
         let t2 = t1 + Duration::from_millis(200);
@@ -816,12 +890,14 @@ mod tests {
         let mut sm = StateMachine::new(AnimationState::Idle);
 
         let mut a = event(HookEventKind::PreInvocation, "alpha");
-        a.last_user_input = Some("Alpha task".to_string());
+        a.last_user_input = Some("raw prompt alpha".to_string());
+        a.conversation_title = Some("Alpha task".to_string());
         sm.apply_event(a, t0);
 
         let t1 = t0 + Duration::from_secs(1);
         let mut b = event(HookEventKind::PreToolUse, "beta");
-        b.last_user_input = Some("Beta task".to_string());
+        b.last_user_input = Some("raw prompt beta".to_string());
+        b.conversation_title = Some("Beta task".to_string());
         b.tool_name = Some("read_file".to_string());
         b.tool_target = Some("lib.rs".to_string());
         let v = sm.apply_event(b, t1);
@@ -956,5 +1032,54 @@ mod tests {
 
         sm.clear_activity();
         assert!(sm.recent_activity(10).is_empty());
+    }
+
+    #[test]
+    fn conversation_title_ignores_raw_prompt_and_preserves_resolved_title() {
+        let t0 = Instant::now();
+        let mut sm = StateMachine::new(AnimationState::Idle);
+
+        // Raw last_user_input must never populate task_title.
+        let mut pre = event(HookEventKind::PreInvocation, "conv-title");
+        pre.workspace_name = Some("agy-pets".to_string());
+        pre.last_user_input = Some("a very long raw user prompt pasted as is".to_string());
+        let v = sm.apply_event(pre, t0);
+        assert_eq!(v.task_title, None);
+        assert_eq!(v.project_name.as_deref(), Some("agy-pets"));
+        assert!(!sm.session_has_title("conv-title"));
+
+        // Blank title / unknown session / duplicate updates return false.
+        assert!(!sm.set_conversation_title("missing", "Title"));
+        assert!(!sm.set_conversation_title("conv-title", "   \n  "));
+        assert!(sm.set_conversation_title("conv-title", "  Short\n  Task Title  "));
+        assert!(sm.session_has_title("conv-title"));
+        assert!(!sm.is_title_owned_by_other_session("conv-title", "Short Task Title"));
+        assert!(sm.is_title_owned_by_other_session("other-conv", "Short Task Title"));
+        assert_eq!(sm.session_project_name("conv-title").as_deref(), Some("agy-pets"));
+        assert_eq!(sm.active_session_count(), 1);
+        assert_eq!(sm.focused_session_id(), Some("conv-title"));
+        assert_eq!(
+            sm.view_state().task_title.as_deref(),
+            Some("Short Task Title")
+        );
+        assert!(!sm.set_conversation_title("conv-title", "Short Task Title"));
+
+        // Follow-up hook event with a new raw prompt preserves resolved task_title.
+        let mut follow = event(HookEventKind::PreInvocation, "conv-title");
+        follow.last_user_input = Some("another follow-up raw prompt".to_string());
+        let v = sm.apply_event(follow, t0 + Duration::from_secs(1));
+        assert_eq!(v.task_title.as_deref(), Some("Short Task Title"));
+        assert_eq!(
+            sm.recent_activity(1)[0].summary,
+            "Prompt: another follow-up raw prompt"
+        );
+
+        // Explicit conversation_title in a hook payload updates task_title directly.
+        let mut titled = event(HookEventKind::PreToolUse, "conv-title");
+        titled.conversation_title = Some("Renamed From Hook".to_string());
+        titled.tool_name = Some("read_file".to_string());
+        titled.tool_target = Some("src/main.rs".to_string());
+        let v = sm.apply_event(titled, t0 + Duration::from_secs(2));
+        assert_eq!(v.task_title.as_deref(), Some("Renamed From Hook"));
     }
 }

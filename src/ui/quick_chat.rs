@@ -28,6 +28,9 @@ const BRIDGE_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CONVERSATION_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const CONVERSATION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONVERSATION_READ_TIMEOUT: Duration = Duration::from_secs(8);
+const CONVERSATION_META_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+const CONVERSATION_META_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const CONVERSATION_META_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_HINT_TEXT: &str = "Enter to send · Esc to close";
 
@@ -106,6 +109,117 @@ struct ConnectErrorReply {
     message: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GetConversationRequest<'a> {
+    conversation_id: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetConversationResponse {
+    #[serde(default)]
+    annotations: Option<ConversationAnnotations>,
+    #[serde(default)]
+    conversation: Option<ConversationEnvelope>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConversationEnvelope {
+    #[serde(default)]
+    annotations: Option<ConversationAnnotations>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConversationAnnotations {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// Fetch the authoritative conversation title (`annotations.title`) from Antigravity's
+/// local `ConversationService/GetConversation` endpoint. Intentionally ignores `state.summary`
+/// because live responses store the raw user prompt there.
+pub fn fetch_conversation_title(
+    ls_address: &str,
+    csrf_token: &str,
+    conversation_id: &str,
+) -> Result<Option<String>, String> {
+    let conv_id = conversation_id.trim();
+    if conv_id.is_empty() || conv_id == "default" {
+        return Ok(None);
+    }
+
+    let addr = ConversationServiceBackend::normalize_address(ls_address)
+        .ok_or_else(|| "Antigravity server address unavailable".to_string())?;
+    let token = csrf_token.trim();
+    if token.is_empty() || token.contains('\r') || token.contains('\n') {
+        return Err("Antigravity CSRF token unavailable".to_string());
+    }
+
+    let payload = GetConversationRequest {
+        conversation_id: conv_id,
+    };
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize GetConversation payload: {e}"))?;
+
+    let mut request = format!(
+        "POST /product.v1.ConversationService/GetConversation HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Content-Type: application/json\r\n\
+         Connect-Protocol-Version: 1\r\n\
+         x-antigravity-csrf-token: {token}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&body);
+
+    let mut stream =
+        ConversationServiceBackend::connect_stream_with_timeout(addr, CONVERSATION_META_CONNECT_TIMEOUT)?;
+    let _ = stream.set_write_timeout(Some(CONVERSATION_META_WRITE_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(CONVERSATION_META_READ_TIMEOUT));
+    stream
+        .write_all(&request)
+        .map_err(|e| format!("failed requesting conversation metadata from Antigravity: {e}"))?;
+    let _ = stream.flush();
+
+    let mut raw_resp = Vec::with_capacity(1024);
+    let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES as u64);
+    limited
+        .read_to_end(&mut raw_resp)
+        .map_err(|e| format!("failed reading Antigravity conversation metadata: {e}"))?;
+
+    let (status, resp_body) = parse_http_response(&raw_resp)?;
+    if !(200..300).contains(&status) {
+        let detail = serde_json::from_slice::<ConnectErrorReply>(&resp_body)
+            .ok()
+            .and_then(|err| err.message)
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+
+        return match detail {
+            Some(msg) => Err(format!("Antigravity returned HTTP {status}: {msg}")),
+            None => Err(format!("Antigravity returned HTTP {status}")),
+        };
+    }
+
+    let parsed: GetConversationResponse = serde_json::from_slice(&resp_body)
+        .map_err(|e| format!("failed to parse GetConversation response: {e}"))?;
+    let raw_title = parsed
+        .annotations
+        .and_then(|a| a.title)
+        .or_else(|| parsed.conversation.and_then(|c| c.annotations).and_then(|a| a.title));
+    let normalized = raw_title.and_then(|t| {
+        let collapsed: Vec<&str> = t.split_whitespace().collect();
+        if collapsed.is_empty() {
+            None
+        } else {
+            Some(collapsed.join(" "))
+        }
+    });
+    Ok(normalized)
+}
+
 /// Dispatches prompts directly into Antigravity's local `ConversationService/CreateConversation` API.
 #[derive(Debug, Default)]
 pub struct ConversationServiceBackend;
@@ -125,6 +239,10 @@ impl ConversationServiceBackend {
     }
 
     fn connect_stream(addr: &str) -> Result<TcpStream, String> {
+        Self::connect_stream_with_timeout(addr, CONVERSATION_CONNECT_TIMEOUT)
+    }
+
+    fn connect_stream_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
         let addrs: Vec<_> = addr
             .to_socket_addrs()
             .map_err(|e| format!("failed to resolve Antigravity address '{addr}': {e}"))?
@@ -135,7 +253,7 @@ impl ConversationServiceBackend {
 
         let mut last_err = None;
         for sock_addr in addrs {
-            match TcpStream::connect_timeout(&sock_addr, CONVERSATION_CONNECT_TIMEOUT) {
+            match TcpStream::connect_timeout(&sock_addr, timeout) {
                 Ok(stream) => return Ok(stream),
                 Err(err) => last_err = Some(err),
             }
@@ -1110,6 +1228,128 @@ mod tests {
         assert_eq!(parsed["projectId"], "proj-42");
         assert_eq!(parsed["model"], "flash");
         assert_eq!(parsed["prompt"][0]["text"], "run unit tests");
+    }
+
+    #[test]
+    fn fetch_conversation_title_parses_annotations_title_and_ignores_summary() {
+        // Empty or "default" conversation IDs short-circuit without connecting.
+        assert_eq!(
+            fetch_conversation_title("127.0.0.1:1", "tok", "").unwrap(),
+            None
+        );
+        assert_eq!(
+            fetch_conversation_title("127.0.0.1:1", "tok", "default").unwrap(),
+            None
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for idx in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_head = Vec::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    request_head.push(line);
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                captured.push((request_head, String::from_utf8(body).unwrap()));
+
+                let response = match idx {
+                    // 0: top-level annotations.title with extra whitespace/newline
+                    0 => {
+                        let json = r#"{"id":"conv-1","annotations":{"title":"  Fixing Codex\n  Task Title  "},"state":{"summary":"raw user prompt should be ignored"}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                            json.len()
+                        )
+                    }
+                    // 1: wrapped conversation.annotations.title
+                    1 => {
+                        let json = r#"{"conversation":{"id":"conv-2","annotations":{"title":"Wrapped Title"}}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                            json.len()
+                        )
+                    }
+                    // 2: missing/empty annotations.title with raw prompt in state.summary -> Ok(None)
+                    2 => {
+                        let json = r#"{"id":"conv-3","annotations":{"title":"   "},"state":{"summary":"just some raw prompt text"}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                            json.len()
+                        )
+                    }
+                    // 3: chunked encoding
+                    3 => {
+                        let json = r#"{"annotations":{"title":"Chunked Title"}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{json}\r\n0\r\n\r\n",
+                            json.len()
+                        )
+                    }
+                    // 4: non-2xx error with ConnectErrorReply message
+                    _ => {
+                        let json = r#"{"message":"conversation not found"}"#;
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                            json.len()
+                        )
+                    }
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        let addr_str = format!("http://{addr}/");
+        assert_eq!(
+            fetch_conversation_title(&addr_str, "csrf-xyz", "conv-1").unwrap(),
+            Some("Fixing Codex Task Title".to_string())
+        );
+        assert_eq!(
+            fetch_conversation_title(&addr_str, "csrf-xyz", "conv-2").unwrap(),
+            Some("Wrapped Title".to_string())
+        );
+        assert_eq!(
+            fetch_conversation_title(&addr_str, "csrf-xyz", "conv-3").unwrap(),
+            None
+        );
+        assert_eq!(
+            fetch_conversation_title(&addr_str, "csrf-xyz", "conv-4").unwrap(),
+            Some("Chunked Title".to_string())
+        );
+        let err = fetch_conversation_title(&addr_str, "csrf-xyz", "conv-5").unwrap_err();
+        assert!(err.contains("404"));
+        assert!(err.contains("conversation not found"));
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 5);
+        let (head0, body0) = &captured[0];
+        assert!(head0[0].starts_with("POST /product.v1.ConversationService/GetConversation HTTP/1.1"));
+        assert!(head0
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("Connect-Protocol-Version: 1\r\n")));
+        assert!(head0
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("x-antigravity-csrf-token: csrf-xyz\r\n")));
+        let req_json: serde_json::Value = serde_json::from_str(body0).unwrap();
+        assert_eq!(req_json["conversationId"], "conv-1");
     }
 
     #[test]

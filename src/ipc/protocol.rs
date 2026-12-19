@@ -118,6 +118,7 @@ mod tests {
                 ls_address: None,
                 csrf_token: None,
                 project_id: None,
+                conversation_title: None,
             })),
             IpcMessage::HookEvent(Box::new(HookEvent {
                 kind: HookEventKind::SessionStart,
@@ -134,6 +135,7 @@ mod tests {
                 ls_address: Some("localhost:41234".to_string()),
                 csrf_token: Some("csrf-secret".to_string()),
                 project_id: Some("proj-99".to_string()),
+                conversation_title: Some("Fixing Codex Task Title Display".to_string()),
             })),
             IpcMessage::SelectPet {
                 pet_id: "roxy-migurdia".to_string(),

@@ -292,6 +292,7 @@ mod tests {
             ls_address: None,
             csrf_token: None,
             project_id: None,
+            conversation_title: None,
         }))
     }
 

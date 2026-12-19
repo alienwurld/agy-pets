@@ -19,7 +19,8 @@ use crate::pets::spritesheet::{AnimationState, SpriteSheet};
 use crate::pets::{PetEntry, PetRegistry};
 use crate::platform::x11;
 use crate::state::{
-    default_state_subtitle, ActivityKind, PetViewState, StateMachine, MAX_ACTIVITY_ENTRIES,
+    default_state_subtitle, ActivityKind, HookEventKind, PetViewState, StateMachine,
+    MAX_ACTIVITY_ENTRIES,
 };
 use crate::ui::activity::{ActivityAction, ActivityPopover, ActivitySnapshot};
 use crate::ui::canvas::{
@@ -28,8 +29,8 @@ use crate::ui::canvas::{
 use crate::ui::gaze::{GazeDirection, GazeTracker};
 use crate::ui::menu::{self, MenuAction, MenuSnapshot, PetMenuItem, QuickPopover};
 use crate::ui::quick_chat::{
-    DispatchBackend, PromptContext, PromptDispatcher, QuickChatAction, QuickChatPopover,
-    QuickChatSnapshot,
+    fetch_conversation_title, DispatchBackend, PromptContext, PromptDispatcher, QuickChatAction,
+    QuickChatPopover, QuickChatSnapshot,
 };
 use crate::ui::wander::IdleWander;
 
@@ -53,6 +54,9 @@ const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(250);
 const GAZE_ACTIVE_POLL_MS: u64 = 33;
 const GAZE_IDLE_POLL_MS: u64 = 100;
 const FADE_TICK_MS: u64 = 25;
+const TITLE_RETRY_DELAYS_MS: &[u64] = &[1200, 2000, 3500, 5000, 8000];
+const TITLE_FETCH_MIN_GAP: Duration = Duration::from_millis(500);
+const TITLE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 const PILL_FADE_IN_MS: f64 = 180.0;
 const PILL_FADE_OUT_MS: f64 = 260.0;
@@ -203,6 +207,22 @@ impl ActivePopover {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleSource {
+    ConversationService,
+    AntigravityWindow,
+}
+
+#[derive(Default)]
+struct TitleFetchState {
+    in_flight: bool,
+    attempts_without_title: u8,
+    last_attempt_at: Option<Instant>,
+    last_resolved_at: Option<Instant>,
+    last_source: Option<TitleSource>,
+    retry_timer: Option<glib::SourceId>,
+}
+
 struct CompanionRuntime {
     active_pet_id: String,
     active_pet_sheet_path: PathBuf,
@@ -266,6 +286,7 @@ struct CompanionRuntime {
     ls_address: Option<String>,
     csrf_token: Option<String>,
     project_id: Option<String>,
+    title_fetches: HashMap<String, TitleFetchState>,
 
     position_save_timer: Option<glib::SourceId>,
     pending_position_save: bool,
@@ -526,6 +547,7 @@ pub fn run_pet_window(
         ls_address: env_non_empty("ANTIGRAVITY_LS_ADDRESS"),
         csrf_token: env_non_empty("ANTIGRAVITY_CSRF_TOKEN"),
         project_id: env_non_empty("ANTIGRAVITY_PROJECT_ID"),
+        title_fetches: HashMap::new(),
         position_save_timer: None,
         pending_position_save: false,
         user_drag_moved: false,
@@ -599,9 +621,7 @@ pub fn run_pet_window(
                 match rt.transient_status.as_ref().filter(|(_, _, until)| now < *until) {
                     Some((t, s, _)) => (t.as_str(), s.as_str()),
                     None => (
-                        view.task_title
-                            .as_deref()
-                            .unwrap_or(rt.pet_display_name.as_str()),
+                        resolve_pill_title(view, rt.pet_display_name.as_str()),
                         view.subtitle
                             .as_deref()
                             .unwrap_or_else(|| default_state_subtitle(view.animation)),
@@ -1033,6 +1053,12 @@ pub fn run_pet_window(
         IpcServer::start_with_reply(opts.socket_path.clone(), move |msg| match msg {
             IpcMessage::HookEvent(ev) => {
                 let now = Instant::now();
+                let conv_id = ev.conversation_id.trim().to_string();
+                let event_kind = ev.kind;
+                let had_hook_title = ev
+                    .conversation_title
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty());
                 let (was_hidden, refresh_activity) = {
                     let mut rt = runtime_ipc.borrow_mut();
                     let hidden = rt.hidden;
@@ -1066,6 +1092,15 @@ pub fn run_pet_window(
                 if refresh_activity {
                     schedule_activity_refresh(&runtime_ipc, &win_ipc, &area_ipc);
                 }
+                maybe_fetch_conversation_title(
+                    &runtime_ipc,
+                    &win_ipc,
+                    &area_ipc,
+                    &conv_id,
+                    event_kind,
+                    had_hook_title,
+                    false,
+                );
                 None
             }
             IpcMessage::SelectPet { pet_id } => {
@@ -1178,6 +1213,258 @@ fn build_prompt_context(rt: &CompanionRuntime) -> PromptContext {
         submit_chat_shortcut: Some(rt.config.resolved_submit_chat_shortcut()),
         clipboard_prepared: false,
     }
+}
+
+fn resolve_pill_title<'a>(view: &'a PetViewState, pet_display_name: &'a str) -> &'a str {
+    if let Some(title) = view.task_title.as_deref() {
+        return title;
+    }
+    let is_ready_in_project = view
+        .subtitle
+        .as_deref()
+        .is_some_and(|s| s.starts_with("Ready in "));
+    if !view.is_idle && !is_ready_in_project {
+        if let Some(project) = view.project_name.as_deref() {
+            return project;
+        }
+    }
+    pet_display_name
+}
+
+fn maybe_fetch_conversation_title(
+    runtime_rc: &Rc<RefCell<CompanionRuntime>>,
+    window: &gtk::Window,
+    drawing_area: &gtk::DrawingArea,
+    conversation_id: &str,
+    event_kind: HookEventKind,
+    had_hook_title: bool,
+    is_retry: bool,
+) {
+    let conv_id = conversation_id.trim();
+    if conv_id.is_empty() || conv_id == "default" {
+        return;
+    }
+
+    let now = Instant::now();
+    let (ls_creds, preferred_workspace) = {
+        let mut rt = runtime_rc.borrow_mut();
+        if had_hook_title {
+            let entry = rt.title_fetches.entry(conv_id.to_string()).or_default();
+            if let Some(timer) = entry.retry_timer.take() {
+                timer.remove();
+            }
+            entry.attempts_without_title = 0;
+            entry.last_resolved_at = Some(now);
+            entry.last_source = Some(TitleSource::ConversationService);
+            return;
+        }
+
+        let ls_creds = rt.ls_address.clone().zip(rt.csrf_token.clone());
+        let preferred_workspace = rt.state_machine.session_project_name(conv_id);
+        let has_title = rt.state_machine.session_has_title(conv_id);
+        let entry = rt.title_fetches.entry(conv_id.to_string()).or_default();
+        if entry.in_flight {
+            return;
+        }
+
+        if has_title {
+            let should_refresh = !is_retry
+                && event_kind == HookEventKind::PreInvocation
+                && entry
+                    .last_resolved_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= TITLE_REFRESH_INTERVAL);
+            if !should_refresh {
+                return;
+            }
+        } else {
+            if !is_retry
+                && entry
+                    .last_attempt_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < TITLE_FETCH_MIN_GAP)
+            {
+                return;
+            }
+            if !is_retry && event_kind == HookEventKind::PreInvocation {
+                entry.attempts_without_title = 0;
+            }
+        }
+
+        if let Some(timer) = entry.retry_timer.take() {
+            timer.remove();
+        }
+        entry.in_flight = true;
+        entry.last_attempt_at = Some(now);
+        (ls_creds, preferred_workspace)
+    };
+
+    let rt_weak = Rc::downgrade(runtime_rc);
+    let win_done = window.clone();
+    let area_done = drawing_area.clone();
+    let conv_bg = conv_id.to_string();
+    let conv_done = conv_id.to_string();
+
+    run_in_background(
+        move || {
+            let mut api_err: Option<String> = None;
+            if let Some((addr, token)) = ls_creds {
+                match fetch_conversation_title(&addr, &token, &conv_bg) {
+                    Ok(Some(title)) => {
+                        return Ok(Some((title, TitleSource::ConversationService)));
+                    }
+                    Ok(None) => {
+                        // ConversationService is live and authoritative; retry until title exists.
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        api_err = Some(err);
+                    }
+                }
+            }
+
+            if let Some(title) =
+                x11::antigravity_conversation_title(preferred_workspace.as_deref())
+            {
+                return Ok(Some((title, TitleSource::AntigravityWindow)));
+            }
+
+            match api_err {
+                Some(err) => Err(err),
+                None => Ok(None),
+            }
+        },
+        move |result| {
+            let Some(runtime) = rt_weak.upgrade() else {
+                return;
+            };
+            let done_now = Instant::now();
+            let mut should_sync = false;
+            let mut refresh_activity = false;
+            let mut retry_delay: Option<Duration> = None;
+
+            {
+                let mut rt = runtime.borrow_mut();
+                let debug = rt.debug;
+                match result {
+                    Ok(Some((title, source))) => {
+                        let has_title = rt.state_machine.session_has_title(&conv_done);
+                        let owned_by_other = source == TitleSource::AntigravityWindow
+                            && rt
+                                .state_machine
+                                .is_title_owned_by_other_session(&conv_done, &title);
+                        let skip_background = source == TitleSource::AntigravityWindow
+                            && rt.state_machine.active_session_count() > 1
+                            && rt.state_machine.focused_session_id() != Some(conv_done.as_str());
+                        let blocked_by_authoritative = source == TitleSource::AntigravityWindow
+                            && has_title
+                            && rt
+                                .title_fetches
+                                .get(&conv_done)
+                                .is_some_and(|s| s.last_source == Some(TitleSource::ConversationService));
+
+                        if owned_by_other {
+                            let entry = rt.title_fetches.entry(conv_done.clone()).or_default();
+                            entry.in_flight = false;
+                            if !has_title {
+                                let idx = entry.attempts_without_title as usize;
+                                if idx < TITLE_RETRY_DELAYS_MS.len() {
+                                    entry.attempts_without_title =
+                                        entry.attempts_without_title.saturating_add(1);
+                                    retry_delay =
+                                        Some(Duration::from_millis(TITLE_RETRY_DELAYS_MS[idx]));
+                                }
+                            }
+                        } else if skip_background || blocked_by_authoritative {
+                            let entry = rt.title_fetches.entry(conv_done.clone()).or_default();
+                            entry.in_flight = false;
+                        } else {
+                            let entry = rt.title_fetches.entry(conv_done.clone()).or_default();
+                            entry.in_flight = false;
+                            entry.attempts_without_title = 0;
+                            entry.last_resolved_at = Some(done_now);
+                            entry.last_source = Some(source);
+                            if let Some(timer) = entry.retry_timer.take() {
+                                timer.remove();
+                            }
+                            if rt.state_machine.set_conversation_title(&conv_done, &title) {
+                                should_sync = true;
+                                refresh_activity =
+                                    matches!(rt.active_popover, Some(ActivePopover::Activity(_)));
+                                if debug {
+                                    eprintln!(
+                                        "[agy-pets] resolved title for {conv_done} ({source:?}): {title}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let has_title = rt.state_machine.session_has_title(&conv_done);
+                        let entry = rt.title_fetches.entry(conv_done.clone()).or_default();
+                        entry.in_flight = false;
+                        if !has_title {
+                            let idx = entry.attempts_without_title as usize;
+                            if idx < TITLE_RETRY_DELAYS_MS.len() {
+                                entry.attempts_without_title =
+                                    entry.attempts_without_title.saturating_add(1);
+                                retry_delay =
+                                    Some(Duration::from_millis(TITLE_RETRY_DELAYS_MS[idx]));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let entry = rt.title_fetches.entry(conv_done.clone()).or_default();
+                        entry.in_flight = false;
+                        if debug {
+                            eprintln!(
+                                "[agy-pets] title fetch failed for {conv_done}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if should_sync {
+                sync_runtime(&runtime, &win_done, &area_done);
+                if refresh_activity {
+                    schedule_activity_refresh(&runtime, &win_done, &area_done);
+                }
+            }
+
+            if let Some(delay) = retry_delay {
+                let mut rt = runtime.borrow_mut();
+                let entry = rt.title_fetches.entry(conv_done.clone()).or_default();
+                if let Some(old) = entry.retry_timer.take() {
+                    old.remove();
+                }
+                let rt_retry = Rc::downgrade(&runtime);
+                let win_retry = win_done.clone();
+                let area_retry = area_done.clone();
+                let conv_retry = conv_done.clone();
+                let id = glib::timeout_add_local_once(delay, move || {
+                    let Some(runtime_inner) = rt_retry.upgrade() else {
+                        return;
+                    };
+                    {
+                        let mut guard = runtime_inner.borrow_mut();
+                        if let Some(state) = guard.title_fetches.get_mut(&conv_retry) {
+                            // Clear first so nothing ever removes an already-firing one-shot SourceId.
+                            state.retry_timer = None;
+                        }
+                    }
+                    maybe_fetch_conversation_title(
+                        &runtime_inner,
+                        &win_retry,
+                        &area_retry,
+                        &conv_retry,
+                        event_kind,
+                        false,
+                        true,
+                    );
+                });
+                entry.retry_timer = Some(id);
+            }
+        },
+    );
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
@@ -2225,6 +2512,11 @@ fn quit_companion(runtime_rc: &Rc<RefCell<CompanionRuntime>>) {
         if let Some(timer) = rt.popover_auto_close_timer.take() {
             timer.remove();
         }
+        for state in rt.title_fetches.values_mut() {
+            if let Some(timer) = state.retry_timer.take() {
+                timer.remove();
+            }
+        }
         (rt.active_popover.take(), rt.context_menu.take())
     };
     if let Some(pop) = popover {
@@ -2990,5 +3282,41 @@ mod tests {
             (100.0, 200.0),
             t0 + CLICK_MAX_DURATION + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn resolve_pill_title_prefers_task_title_then_active_project_then_pet_name() {
+        let mut view = PetViewState {
+            animation: AnimationState::Running,
+            task_title: Some("Fixing Codex Task Title Display".to_string()),
+            project_name: Some("agy-pets".to_string()),
+            subtitle: Some("Thinking...".to_string()),
+            active_sessions: 1,
+            focused_session_id: Some("c1".to_string()),
+            is_idle: false,
+        };
+        assert_eq!(
+            resolve_pill_title(&view, "Gemini-tan"),
+            "Fixing Codex Task Title Display"
+        );
+
+        // Active without task_title yet shows project name instead of raw prompt.
+        view.task_title = None;
+        assert_eq!(resolve_pill_title(&view, "Gemini-tan"), "agy-pets");
+
+        // SessionStart ("Ready in agy-pets") falls back to pet name to avoid duplicating project name.
+        view.subtitle = Some("Ready in agy-pets".to_string());
+        assert_eq!(resolve_pill_title(&view, "Gemini-tan"), "Gemini-tan");
+
+        // Idle without task_title shows pet name.
+        view.subtitle = Some("Idle".to_string());
+        view.is_idle = true;
+        assert_eq!(resolve_pill_title(&view, "Gemini-tan"), "Gemini-tan");
+
+        // Active without project_name falls back to pet name.
+        view.is_idle = false;
+        view.project_name = None;
+        view.subtitle = Some("Thinking...".to_string());
+        assert_eq!(resolve_pill_title(&view, "Gemini-tan"), "Gemini-tan");
     }
 }

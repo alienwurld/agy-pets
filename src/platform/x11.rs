@@ -154,6 +154,129 @@ pub fn focus_antigravity_window_id(preferred_workspace: Option<&str>) -> Option<
     }
 }
 
+/// Query the active Antigravity window's X11 title as a conversation task-title fallback
+/// when `ConversationService` credentials are unavailable.
+pub fn antigravity_conversation_title(preferred_workspace: Option<&str>) -> Option<String> {
+    let output = match Command::new("wmctrl").arg("-lx").output() {
+        Ok(out) if out.status.success() => out,
+        _ => return None,
+    };
+    let active_win_id = Command::new("xprop")
+        .args(["-root", "_NET_ACTIVE_WINDOW"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_net_active_window_id(&String::from_utf8_lossy(&out.stdout)));
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_antigravity_window_title_from(&stdout, active_win_id, preferred_workspace)
+}
+
+/// Extract a sanitized Antigravity conversation title from `wmctrl -lx` output,
+/// checking the currently focused Antigravity window first.
+pub(crate) fn parse_antigravity_window_title_from(
+    wmctrl_output: &str,
+    active_win_id: Option<u64>,
+    preferred_workspace: Option<&str>,
+) -> Option<String> {
+    let mut active_candidates: Vec<String> = Vec::new();
+    let mut other_candidates: Vec<String> = Vec::new();
+
+    for line in wmctrl_output.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(win_id) = fields.next() else {
+            continue;
+        };
+        let Some(_desktop) = fields.next() else {
+            continue;
+        };
+        let Some(wm_class) = fields.next() else {
+            continue;
+        };
+        let _host = fields.next();
+        let title: String = fields.collect::<Vec<_>>().join(" ");
+
+        let class_lower = wm_class.to_ascii_lowercase();
+        let title_lower = title.to_ascii_lowercase();
+        let is_companion = class_lower.contains("agy-pets")
+            || title_lower.starts_with("agy-pets —")
+            || title_lower.starts_with("agy-pets quick")
+            || title_lower.starts_with("agy-pets activity")
+            || title_lower.starts_with("agy-pets switcher");
+        if is_companion || !class_lower.contains("antigravity") {
+            continue;
+        }
+
+        if active_win_id.is_some() && parse_x11_window_hex(win_id) == active_win_id {
+            active_candidates.push(title);
+        } else {
+            other_candidates.push(title);
+        }
+    }
+
+    active_candidates
+        .into_iter()
+        .chain(other_candidates)
+        .find_map(|raw| sanitize_antigravity_window_title(&raw, preferred_workspace))
+}
+
+fn sanitize_antigravity_window_title(
+    raw: &str,
+    preferred_workspace: Option<&str>,
+) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+
+    let lower = collapsed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "antigravity"
+            | "google antigravity"
+            | "new conversation"
+            | "new chat"
+            | "new task"
+            | "home"
+            | "settings"
+            | "plugins"
+            | "automations"
+            | "customizations"
+            | "inbox"
+            | "projects"
+            | "welcome"
+    ) {
+        return None;
+    }
+
+    if lower.ends_with(" - antigravity")
+        || lower.ends_with(" — antigravity")
+        || lower.ends_with(" | antigravity")
+    {
+        return None;
+    }
+
+    if let Some(ws) = preferred_workspace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        if lower == ws {
+            return None;
+        }
+    }
+
+    if let Some(prefix) = collapsed.strip_suffix("...") {
+        let trimmed = prefix.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(format!("{trimmed}…"));
+    }
+
+    Some(collapsed)
+}
+
 /// Extract the X11 window ID of an Antigravity window from `wmctrl -lx` output.
 #[cfg(test)]
 pub(crate) fn parse_antigravity_window_id(wmctrl_output: &str) -> Option<String> {
@@ -628,6 +751,63 @@ mod tests {
         assert_eq!(
             parse_antigravity_window_id_for(multi, Some("missing-repo")).as_deref(),
             Some("0x04e00010")
+        );
+    }
+
+    #[test]
+    fn parses_antigravity_conversation_title_and_filters_generic_or_ide_titles() {
+        let live_sample = "\
+0x03000003  0 nemo-desktop.Nemo-desktop  epic-alien-pc Desktop
+0x05400004  0 antigravity.antigravity    epic-alien-pc Fixing Codex Task Title D...
+0x06a00003  0 agy-pets.Agy-pets          epic-alien-pc agy-pets — Gemini-tan
+";
+        assert_eq!(
+            parse_antigravity_window_title_from(live_sample, Some(0x0540_0004), Some("agy-pets"))
+                .as_deref(),
+            Some("Fixing Codex Task Title D…")
+        );
+
+        let full_title = "\
+0x05400010  0 antigravity.antigravity    epic-alien-pc UI And UX Polish
+";
+        assert_eq!(
+            parse_antigravity_window_title_from(full_title, None, Some("agy-pets")).as_deref(),
+            Some("UI And UX Polish")
+        );
+
+        // Multi-window: active Antigravity window takes precedence.
+        let multi = "\
+0x05400001  0 antigravity.antigravity    host First Conversation
+0x05400002  0 antigravity.antigravity    host Second Conversation
+";
+        assert_eq!(
+            parse_antigravity_window_title_from(multi, Some(0x0540_0002), None).as_deref(),
+            Some("Second Conversation")
+        );
+
+        // Rejects generic app/nav titles, IDE-style titles, workspace-only title, and companion windows.
+        let filtered = "\
+0x06a00003  0 agy-pets.Agy-pets          host agy-pets — Gemini-tan
+0x05400001  0 antigravity.antigravity    host Antigravity
+0x05400002  0 antigravity.antigravity    host New Conversation
+0x05400003  0 antigravity.antigravity    host agy-pets - Antigravity
+0x05400004  0 antigravity.antigravity    host window.rs — agy-pets — Antigravity
+0x05400005  0 antigravity.antigravity    host agy-pets
+";
+        assert_eq!(
+            parse_antigravity_window_title_from(filtered, Some(0x0540_0001), Some("agy-pets")),
+            None
+        );
+
+        // Falls through from generic active window to another Antigravity window with a real title.
+        let fallback_second = "\
+0x05400001  0 antigravity.antigravity    host New Conversation
+0x05400002  0 antigravity.antigravity    host Real Task Title
+";
+        assert_eq!(
+            parse_antigravity_window_title_from(fallback_second, Some(0x0540_0001), None)
+                .as_deref(),
+            Some("Real Task Title")
         );
     }
 

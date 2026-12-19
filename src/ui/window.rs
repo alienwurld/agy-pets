@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1212,6 +1213,7 @@ fn build_prompt_context(rt: &CompanionRuntime) -> PromptContext {
         focus_chat_shortcut: rt.config.resolved_focus_chat_shortcut(),
         submit_chat_shortcut: Some(rt.config.resolved_submit_chat_shortcut()),
         clipboard_prepared: false,
+        clipboard_paste_probe: None,
     }
 }
 
@@ -1720,8 +1722,39 @@ fn handle_quick_chat_action(
             let preferred = dispatcher.preferred_backend(&ctx);
             if preferred == DispatchBackend::AntigravityWindow {
                 let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
-                clipboard.set_text(&trimmed);
-                clipboard.store();
+                let read_count = Arc::new(AtomicUsize::new(0));
+                let targets = [
+                    gtk::TargetEntry::new("UTF8_STRING", gtk::TargetFlags::empty(), 0),
+                    gtk::TargetEntry::new("COMPOUND_TEXT", gtk::TargetFlags::empty(), 0),
+                    gtk::TargetEntry::new("TEXT", gtk::TargetFlags::empty(), 0),
+                    gtk::TargetEntry::new("STRING", gtk::TargetFlags::empty(), 0),
+                    gtk::TargetEntry::new(
+                        "text/plain;charset=utf-8",
+                        gtk::TargetFlags::empty(),
+                        0,
+                    ),
+                    gtk::TargetEntry::new("text/plain", gtk::TargetFlags::empty(), 0),
+                ];
+                let prompt_for_clip = trimmed.clone();
+                let read_count_cb = Arc::clone(&read_count);
+                let registered = clipboard.set_with_data(&targets, move |_, sel_data, _| {
+                    let _ = sel_data.set_text(&prompt_for_clip);
+                    read_count_cb.fetch_add(1, Ordering::SeqCst);
+                });
+                if !registered {
+                    clipboard.set_text(&trimmed);
+                }
+                if let Some(display) = gdk::Display::default() {
+                    display.flush();
+                }
+                ctx.clipboard_paste_probe = if registered {
+                    Some(x11::ClipboardPasteProbe {
+                        read_count,
+                        expected_owner: x11::clipboard_selection_owner(),
+                    })
+                } else {
+                    None
+                };
                 ctx.clipboard_prepared = true;
 
                 close_active_popover(runtime_rc, window, drawing_area);

@@ -1,11 +1,610 @@
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void, CString};
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gtk::gdk;
 use gtk::prelude::*;
+
+/// Tracks clipboard read requests performed while pasting into Antigravity's chat input.
+#[derive(Clone, Debug)]
+pub struct ClipboardPasteProbe {
+    pub read_count: Arc<AtomicUsize>,
+    pub expected_owner: Option<u32>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PasteProbeStatus {
+    Confirmed,
+    ExternalClipboardManager,
+    NotRead,
+}
+
+pub(crate) fn evaluate_paste_probe(
+    reads_before: usize,
+    reads_after: usize,
+    expected_owner: Option<u32>,
+    current_owner: Option<u32>,
+) -> PasteProbeStatus {
+    if reads_after > reads_before {
+        PasteProbeStatus::Confirmed
+    } else if reads_before > 0 && expected_owner.is_some() && current_owner != expected_owner {
+        PasteProbeStatus::ExternalClipboardManager
+    } else {
+        PasteProbeStatus::NotRead
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XcbWindowInfo {
+    pub(crate) id: u32,
+    pub(crate) wm_class: String,
+    pub(crate) title: String,
+}
+
+const XCB_ATOM_NONE: u32 = 0;
+const XCB_ATOM_CARDINAL: u32 = 6;
+const XCB_ATOM_STRING: u32 = 31;
+const XCB_ATOM_WINDOW: u32 = 33;
+const XCB_ATOM_WM_NAME: u32 = 39;
+const XCB_ATOM_WM_CLASS: u32 = 67;
+const XCB_CLIENT_MESSAGE: u8 = 33;
+const XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 524_288;
+const XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT: u32 = 1_048_576;
+const XCB_CONFIG_WINDOW_STACK_MODE: u16 = 64;
+const XCB_STACK_MODE_ABOVE: u32 = 0;
+const XCB_INPUT_FOCUS_POINTER_ROOT: u8 = 1;
+const XCB_CURRENT_TIME: u32 = 0;
+
+#[repr(C)]
+struct XcbScreen {
+    root: u32,
+}
+
+#[repr(C)]
+struct XcbScreenIterator {
+    data: *mut XcbScreen,
+    rem: c_int,
+    index: c_int,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct XcbCookie {
+    sequence: c_uint,
+}
+
+#[repr(C)]
+struct XcbInternAtomReply {
+    response_type: u8,
+    pad0: u8,
+    sequence: u16,
+    length: u32,
+    atom: u32,
+}
+
+#[repr(C)]
+struct XcbGetPropertyReply {
+    response_type: u8,
+    format: u8,
+    sequence: u16,
+    length: u32,
+    type_: u32,
+    bytes_after: u32,
+    value_len: u32,
+    pad0: [u8; 12],
+}
+
+#[repr(C)]
+struct XcbGetSelectionOwnerReply {
+    response_type: u8,
+    pad0: u8,
+    sequence: u16,
+    length: u32,
+    owner: u32,
+}
+
+#[repr(C)]
+struct XcbClientMessageEvent {
+    response_type: u8,
+    format: u8,
+    sequence: u16,
+    window: u32,
+    type_: u32,
+    data: [u32; 5],
+}
+
+struct XcbConnection {
+    _lib: DlHandle,
+    conn: *mut c_void,
+    root: u32,
+    disconnect: unsafe extern "C" fn(*mut c_void),
+    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    intern_atom: unsafe extern "C" fn(*mut c_void, u8, u16, *const c_char) -> XcbCookie,
+    intern_atom_reply:
+        unsafe extern "C" fn(*mut c_void, XcbCookie, *mut *mut c_void) -> *mut XcbInternAtomReply,
+    get_property:
+        unsafe extern "C" fn(*mut c_void, u8, u32, u32, u32, u32, u32) -> XcbCookie,
+    get_property_reply:
+        unsafe extern "C" fn(*mut c_void, XcbCookie, *mut *mut c_void) -> *mut XcbGetPropertyReply,
+    get_property_value: unsafe extern "C" fn(*const XcbGetPropertyReply) -> *mut c_void,
+    get_property_value_length: unsafe extern "C" fn(*const XcbGetPropertyReply) -> c_int,
+    get_selection_owner: unsafe extern "C" fn(*mut c_void, u32) -> XcbCookie,
+    get_selection_owner_reply: unsafe extern "C" fn(
+        *mut c_void,
+        XcbCookie,
+        *mut *mut c_void,
+    ) -> *mut XcbGetSelectionOwnerReply,
+    send_event: unsafe extern "C" fn(*mut c_void, u8, u32, u32, *const c_char) -> XcbCookie,
+    map_window: unsafe extern "C" fn(*mut c_void, u32) -> XcbCookie,
+    configure_window: unsafe extern "C" fn(*mut c_void, u32, u16, *const c_void) -> XcbCookie,
+    set_input_focus: unsafe extern "C" fn(*mut c_void, u8, u32, u32) -> XcbCookie,
+}
+
+impl Drop for XcbConnection {
+    fn drop(&mut self) {
+        if !self.conn.is_null() {
+            unsafe {
+                (self.disconnect)(self.conn);
+            }
+        }
+    }
+}
+
+impl XcbConnection {
+    fn connect() -> Result<Self, String> {
+        unsafe {
+            let lib_raw = libc::dlopen(
+                c"libxcb.so.1".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            if lib_raw.is_null() {
+                return Err("libxcb.so.1 unavailable".to_string());
+            }
+            let lib = DlHandle(lib_raw);
+
+            let xcb_connect: unsafe extern "C" fn(*const c_char, *mut c_int) -> *mut c_void =
+                load_dl_symbol(lib.0, b"xcb_connect\0")?;
+            let xcb_connection_has_error: unsafe extern "C" fn(*mut c_void) -> c_int =
+                load_dl_symbol(lib.0, b"xcb_connection_has_error\0")?;
+            let xcb_disconnect: unsafe extern "C" fn(*mut c_void) =
+                load_dl_symbol(lib.0, b"xcb_disconnect\0")?;
+            let xcb_get_setup: unsafe extern "C" fn(*mut c_void) -> *const c_void =
+                load_dl_symbol(lib.0, b"xcb_get_setup\0")?;
+            let xcb_setup_roots_iterator: unsafe extern "C" fn(
+                *const c_void,
+            ) -> XcbScreenIterator =
+                load_dl_symbol(lib.0, b"xcb_setup_roots_iterator\0")?;
+            let xcb_screen_next: unsafe extern "C" fn(*mut XcbScreenIterator) =
+                load_dl_symbol(lib.0, b"xcb_screen_next\0")?;
+            let flush: unsafe extern "C" fn(*mut c_void) -> c_int =
+                load_dl_symbol(lib.0, b"xcb_flush\0")?;
+            let intern_atom: unsafe extern "C" fn(*mut c_void, u8, u16, *const c_char) -> XcbCookie =
+                load_dl_symbol(lib.0, b"xcb_intern_atom\0")?;
+            let intern_atom_reply: unsafe extern "C" fn(
+                *mut c_void,
+                XcbCookie,
+                *mut *mut c_void,
+            ) -> *mut XcbInternAtomReply =
+                load_dl_symbol(lib.0, b"xcb_intern_atom_reply\0")?;
+            let get_property: unsafe extern "C" fn(
+                *mut c_void,
+                u8,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+            ) -> XcbCookie = load_dl_symbol(lib.0, b"xcb_get_property\0")?;
+            let get_property_reply: unsafe extern "C" fn(
+                *mut c_void,
+                XcbCookie,
+                *mut *mut c_void,
+            ) -> *mut XcbGetPropertyReply =
+                load_dl_symbol(lib.0, b"xcb_get_property_reply\0")?;
+            let get_property_value: unsafe extern "C" fn(*const XcbGetPropertyReply) -> *mut c_void =
+                load_dl_symbol(lib.0, b"xcb_get_property_value\0")?;
+            let get_property_value_length: unsafe extern "C" fn(
+                *const XcbGetPropertyReply,
+            ) -> c_int = load_dl_symbol(lib.0, b"xcb_get_property_value_length\0")?;
+            let get_selection_owner: unsafe extern "C" fn(*mut c_void, u32) -> XcbCookie =
+                load_dl_symbol(lib.0, b"xcb_get_selection_owner\0")?;
+            let get_selection_owner_reply: unsafe extern "C" fn(
+                *mut c_void,
+                XcbCookie,
+                *mut *mut c_void,
+            ) -> *mut XcbGetSelectionOwnerReply =
+                load_dl_symbol(lib.0, b"xcb_get_selection_owner_reply\0")?;
+            let send_event: unsafe extern "C" fn(
+                *mut c_void,
+                u8,
+                u32,
+                u32,
+                *const c_char,
+            ) -> XcbCookie = load_dl_symbol(lib.0, b"xcb_send_event\0")?;
+            let map_window: unsafe extern "C" fn(*mut c_void, u32) -> XcbCookie =
+                load_dl_symbol(lib.0, b"xcb_map_window\0")?;
+            let configure_window: unsafe extern "C" fn(
+                *mut c_void,
+                u32,
+                u16,
+                *const c_void,
+            ) -> XcbCookie = load_dl_symbol(lib.0, b"xcb_configure_window\0")?;
+            let set_input_focus: unsafe extern "C" fn(*mut c_void, u8, u32, u32) -> XcbCookie =
+                load_dl_symbol(lib.0, b"xcb_set_input_focus\0")?;
+
+            let mut screen_nbr: c_int = 0;
+            let conn = xcb_connect(ptr::null(), &mut screen_nbr);
+            if conn.is_null() {
+                return Err("xcb_connect returned null".to_string());
+            }
+            if xcb_connection_has_error(conn) != 0 {
+                xcb_disconnect(conn);
+                return Err("XCB connection failed".to_string());
+            }
+
+            let setup = xcb_get_setup(conn);
+            if setup.is_null() {
+                xcb_disconnect(conn);
+                return Err("xcb_get_setup returned null".to_string());
+            }
+
+            let mut iter = xcb_setup_roots_iterator(setup);
+            let mut idx = 0;
+            while idx < screen_nbr && iter.rem > 1 {
+                xcb_screen_next(&mut iter);
+                idx += 1;
+            }
+            if iter.rem <= 0 || iter.data.is_null() {
+                xcb_disconnect(conn);
+                return Err("no XCB screen available".to_string());
+            }
+            let root = (*iter.data).root;
+
+            Ok(Self {
+                _lib: lib,
+                conn,
+                root,
+                disconnect: xcb_disconnect,
+                flush,
+                intern_atom,
+                intern_atom_reply,
+                get_property,
+                get_property_reply,
+                get_property_value,
+                get_property_value_length,
+                get_selection_owner,
+                get_selection_owner_reply,
+                send_event,
+                map_window,
+                configure_window,
+                set_input_focus,
+            })
+        }
+    }
+
+    fn intern_atom(&self, name: &str) -> Option<u32> {
+        let len = u16::try_from(name.len()).ok()?;
+        unsafe {
+            let cookie = (self.intern_atom)(self.conn, 0, len, name.as_ptr().cast::<c_char>());
+            let mut err: *mut c_void = ptr::null_mut();
+            let reply = (self.intern_atom_reply)(self.conn, cookie, &mut err);
+            if !err.is_null() {
+                libc::free(err);
+            }
+            if reply.is_null() {
+                return None;
+            }
+            let atom = (*reply).atom;
+            libc::free(reply.cast::<c_void>());
+            if atom == XCB_ATOM_NONE {
+                None
+            } else {
+                Some(atom)
+            }
+        }
+    }
+
+    fn get_property_u32_vec(&self, win: u32, prop: u32, prop_type: u32) -> Option<Vec<u32>> {
+        unsafe {
+            let cookie = (self.get_property)(self.conn, 0, win, prop, prop_type, 0, 4096);
+            let mut err: *mut c_void = ptr::null_mut();
+            let reply = (self.get_property_reply)(self.conn, cookie, &mut err);
+            if !err.is_null() {
+                libc::free(err);
+            }
+            if reply.is_null() {
+                return None;
+            }
+            let result = if (*reply).format == 32 {
+                let byte_len = (self.get_property_value_length)(reply).max(0) as usize;
+                let count = byte_len / std::mem::size_of::<u32>();
+                let ptr = (self.get_property_value)(reply).cast::<u32>();
+                if count == 0 || ptr.is_null() {
+                    Some(Vec::new())
+                } else {
+                    Some(std::slice::from_raw_parts(ptr, count).to_vec())
+                }
+            } else {
+                None
+            };
+            libc::free(reply.cast::<c_void>());
+            result
+        }
+    }
+
+    fn get_property_bytes(&self, win: u32, prop: u32, prop_type: u32) -> Option<Vec<u8>> {
+        unsafe {
+            let cookie = (self.get_property)(self.conn, 0, win, prop, prop_type, 0, 4096);
+            let mut err: *mut c_void = ptr::null_mut();
+            let reply = (self.get_property_reply)(self.conn, cookie, &mut err);
+            if !err.is_null() {
+                libc::free(err);
+            }
+            if reply.is_null() {
+                return None;
+            }
+            let result = if (*reply).format == 8 {
+                let byte_len = (self.get_property_value_length)(reply).max(0) as usize;
+                let ptr = (self.get_property_value)(reply).cast::<u8>();
+                if byte_len == 0 || ptr.is_null() {
+                    Some(Vec::new())
+                } else {
+                    Some(std::slice::from_raw_parts(ptr, byte_len).to_vec())
+                }
+            } else {
+                None
+            };
+            libc::free(reply.cast::<c_void>());
+            result
+        }
+    }
+
+    fn window_class(&self, win: u32) -> String {
+        let Some(bytes) = self.get_property_bytes(win, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING) else {
+            return String::new();
+        };
+        bytes
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    fn window_title(&self, win: u32, net_wm_name: Option<u32>, utf8_string: Option<u32>) -> String {
+        if let Some(atom_name) = net_wm_name {
+            let prop_type = utf8_string.unwrap_or(XCB_ATOM_NONE);
+            let bytes = self
+                .get_property_bytes(win, atom_name, prop_type)
+                .filter(|b| !b.is_empty())
+                .or_else(|| {
+                    self.get_property_bytes(win, atom_name, XCB_ATOM_NONE)
+                        .filter(|b| !b.is_empty())
+                });
+            if let Some(bytes) = bytes {
+                let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+                let text = String::from_utf8_lossy(trimmed).trim().to_string();
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+        if let Some(bytes) = self.get_property_bytes(win, XCB_ATOM_WM_NAME, XCB_ATOM_NONE) {
+            let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+            return String::from_utf8_lossy(trimmed).trim().to_string();
+        }
+        String::new()
+    }
+
+    fn list_client_windows(&self) -> Vec<XcbWindowInfo> {
+        let net_client_stacking = self.intern_atom("_NET_CLIENT_LIST_STACKING");
+        let net_client_list = self.intern_atom("_NET_CLIENT_LIST");
+        let net_wm_name = self.intern_atom("_NET_WM_NAME");
+        let utf8_string = self.intern_atom("UTF8_STRING");
+
+        let ids = net_client_stacking
+            .and_then(|atom| self.get_property_u32_vec(self.root, atom, XCB_ATOM_WINDOW))
+            .filter(|v| !v.is_empty())
+            .map(|mut v| {
+                // _NET_CLIENT_LIST_STACKING is bottom-to-top; reverse so top-most comes first.
+                v.reverse();
+                v
+            })
+            .or_else(|| {
+                net_client_list
+                    .and_then(|atom| self.get_property_u32_vec(self.root, atom, XCB_ATOM_WINDOW))
+            })
+            .unwrap_or_default();
+
+        let mut windows = Vec::with_capacity(ids.len());
+        for id in ids {
+            if id == 0 {
+                continue;
+            }
+            let wm_class = self.window_class(id);
+            let title = self.window_title(id, net_wm_name, utf8_string);
+            if wm_class.is_empty() && title.is_empty() {
+                continue;
+            }
+            windows.push(XcbWindowInfo {
+                id,
+                wm_class,
+                title,
+            });
+        }
+        windows
+    }
+
+    fn active_window(&self) -> Option<u32> {
+        let atom = self.intern_atom("_NET_ACTIVE_WINDOW")?;
+        let vals = self.get_property_u32_vec(self.root, atom, XCB_ATOM_WINDOW)?;
+        vals.first().copied().filter(|&id| id != 0)
+    }
+
+    fn selection_owner(&self, selection_name: &str) -> Option<u32> {
+        let atom = self.intern_atom(selection_name)?;
+        unsafe {
+            let cookie = (self.get_selection_owner)(self.conn, atom);
+            let mut err: *mut c_void = ptr::null_mut();
+            let reply = (self.get_selection_owner_reply)(self.conn, cookie, &mut err);
+            if !err.is_null() {
+                libc::free(err);
+            }
+            if reply.is_null() {
+                return None;
+            }
+            let owner = (*reply).owner;
+            libc::free(reply.cast::<c_void>());
+            if owner == 0 {
+                None
+            } else {
+                Some(owner)
+            }
+        }
+    }
+
+    fn send_client_message(&self, target_win: u32, msg_type: u32, data: [u32; 5]) {
+        let event = XcbClientMessageEvent {
+            response_type: XCB_CLIENT_MESSAGE,
+            format: 32,
+            sequence: 0,
+            window: target_win,
+            type_: msg_type,
+            data,
+        };
+        debug_assert_eq!(std::mem::size_of::<XcbClientMessageEvent>(), 32);
+        unsafe {
+            (self.send_event)(
+                self.conn,
+                0,
+                self.root,
+                XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                (&event as *const XcbClientMessageEvent).cast::<c_char>(),
+            );
+        }
+    }
+
+    fn activate_window(&self, target_win: u32) {
+        let current_desktop = self
+            .intern_atom("_NET_CURRENT_DESKTOP")
+            .and_then(|atom| self.get_property_u32_vec(self.root, atom, XCB_ATOM_CARDINAL))
+            .and_then(|v| v.first().copied());
+        let win_desktop = self
+            .intern_atom("_NET_WM_DESKTOP")
+            .and_then(|atom| self.get_property_u32_vec(target_win, atom, XCB_ATOM_CARDINAL))
+            .and_then(|v| v.first().copied());
+
+        if let (Some(wd), Some(atom_cur_desk)) =
+            (win_desktop, self.intern_atom("_NET_CURRENT_DESKTOP"))
+        {
+            if wd != 0xFFFF_FFFF && current_desktop != Some(wd) {
+                self.send_client_message(self.root, atom_cur_desk, [wd, XCB_CURRENT_TIME, 0, 0, 0]);
+            }
+        }
+
+        if let (Some(atom_state), Some(atom_hidden)) = (
+            self.intern_atom("_NET_WM_STATE"),
+            self.intern_atom("_NET_WM_STATE_HIDDEN"),
+        ) {
+            self.send_client_message(target_win, atom_state, [0, atom_hidden, 0, 2, 0]);
+        }
+
+        let above = XCB_STACK_MODE_ABOVE;
+        unsafe {
+            (self.map_window)(self.conn, target_win);
+            (self.configure_window)(
+                self.conn,
+                target_win,
+                XCB_CONFIG_WINDOW_STACK_MODE,
+                (&above as *const u32).cast::<c_void>(),
+            );
+        }
+
+        if let Some(atom_active) = self.intern_atom("_NET_ACTIVE_WINDOW") {
+            let cur_active = self.active_window().unwrap_or(0);
+            // source indication = 2 (pager) satisfies EWMH focus-stealing prevention in Muffin/Cinnamon.
+            self.send_client_message(
+                target_win,
+                atom_active,
+                [2, XCB_CURRENT_TIME, cur_active, 0, 0],
+            );
+        }
+
+        unsafe {
+            (self.flush)(self.conn);
+        }
+    }
+
+    fn set_input_focus(&self, target_win: u32) {
+        unsafe {
+            (self.set_input_focus)(
+                self.conn,
+                XCB_INPUT_FOCUS_POINTER_ROOT,
+                target_win,
+                XCB_CURRENT_TIME,
+            );
+            (self.flush)(self.conn);
+        }
+    }
+}
+
+/// Return the current X11 `CLIPBOARD` selection owner window ID, if any.
+pub fn clipboard_selection_owner() -> Option<u32> {
+    XcbConnection::connect()
+        .ok()?
+        .selection_owner("CLIPBOARD")
+}
+
+fn is_companion_window(class_lower: &str, title_lower: &str) -> bool {
+    class_lower.contains("agy-pets")
+        || title_lower.starts_with("agy-pets —")
+        || title_lower.starts_with("agy-pets quick")
+        || title_lower.starts_with("agy-pets activity")
+        || title_lower.starts_with("agy-pets switcher")
+}
+
+pub(crate) fn select_antigravity_window_id(
+    windows: &[XcbWindowInfo],
+    preferred_workspace: Option<&str>,
+) -> Option<u32> {
+    let mut class_matches: Vec<(u32, String)> = Vec::new();
+    let mut title_matches: Vec<(u32, String)> = Vec::new();
+
+    for win in windows {
+        let class_lower = win.wm_class.to_ascii_lowercase();
+        let title_lower = win.title.to_ascii_lowercase();
+        if is_companion_window(&class_lower, &title_lower) {
+            continue;
+        }
+        if class_lower.contains("antigravity") {
+            class_matches.push((win.id, title_lower));
+        } else if title_lower.contains("antigravity") {
+            title_matches.push((win.id, title_lower));
+        }
+    }
+
+    let candidates = if !class_matches.is_empty() {
+        &class_matches
+    } else {
+        &title_matches
+    };
+
+    if let Some(ws) = preferred_workspace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        if let Some((win_id, _)) = candidates.iter().find(|(_, title)| title.contains(&ws)) {
+            return Some(*win_id);
+        }
+    }
+
+    candidates.first().map(|(win_id, _)| *win_id)
+}
 
 /// Monitor or workarea bounding rectangle in X11 root screen coordinates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -135,6 +734,13 @@ pub fn focus_antigravity_window_for(preferred_workspace: Option<&str>) -> bool {
 
 /// Focus the Antigravity desktop window (preferring `preferred_workspace`) and return its X11 window ID.
 pub fn focus_antigravity_window_id(preferred_workspace: Option<&str>) -> Option<String> {
+    if let Ok(conn) = XcbConnection::connect() {
+        let windows = conn.list_client_windows();
+        let win_id = select_antigravity_window_id(&windows, preferred_workspace)?;
+        conn.activate_window(win_id);
+        return Some(format!("0x{win_id:08x}"));
+    }
+
     let output = match Command::new("wmctrl").arg("-lx").output() {
         Ok(out) if out.status.success() => out,
         _ => return None,
@@ -157,6 +763,31 @@ pub fn focus_antigravity_window_id(preferred_workspace: Option<&str>) -> Option<
 /// Query the active Antigravity window's X11 title as a conversation task-title fallback
 /// when `ConversationService` credentials are unavailable.
 pub fn antigravity_conversation_title(preferred_workspace: Option<&str>) -> Option<String> {
+    if let Ok(conn) = XcbConnection::connect() {
+        let windows = conn.list_client_windows();
+        let active_win_id = conn.active_window();
+        let mut active_candidates: Vec<String> = Vec::new();
+        let mut other_candidates: Vec<String> = Vec::new();
+        for win in windows {
+            let class_lower = win.wm_class.to_ascii_lowercase();
+            let title_lower = win.title.to_ascii_lowercase();
+            if is_companion_window(&class_lower, &title_lower)
+                || !class_lower.contains("antigravity")
+            {
+                continue;
+            }
+            if active_win_id == Some(win.id) {
+                active_candidates.push(win.title);
+            } else {
+                other_candidates.push(win.title);
+            }
+        }
+        return active_candidates
+            .into_iter()
+            .chain(other_candidates)
+            .find_map(|raw| sanitize_antigravity_window_title(&raw, preferred_workspace));
+    }
+
     let output = match Command::new("wmctrl").arg("-lx").output() {
         Ok(out) if out.status.success() => out,
         _ => return None,
@@ -198,12 +829,7 @@ pub(crate) fn parse_antigravity_window_title_from(
 
         let class_lower = wm_class.to_ascii_lowercase();
         let title_lower = title.to_ascii_lowercase();
-        let is_companion = class_lower.contains("agy-pets")
-            || title_lower.starts_with("agy-pets —")
-            || title_lower.starts_with("agy-pets quick")
-            || title_lower.starts_with("agy-pets activity")
-            || title_lower.starts_with("agy-pets switcher");
-        if is_companion || !class_lower.contains("antigravity") {
+        if is_companion_window(&class_lower, &title_lower) || !class_lower.contains("antigravity") {
             continue;
         }
 
@@ -308,12 +934,7 @@ pub(crate) fn parse_antigravity_window_id_for(
 
         let class_lower = wm_class.to_ascii_lowercase();
         let title_lower = title.to_ascii_lowercase();
-        let is_companion = class_lower.contains("agy-pets")
-            || title_lower.starts_with("agy-pets —")
-            || title_lower.starts_with("agy-pets quick")
-            || title_lower.starts_with("agy-pets activity")
-            || title_lower.starts_with("agy-pets switcher");
-        if is_companion {
+        if is_companion_window(&class_lower, &title_lower) {
             continue;
         }
 
@@ -414,6 +1035,7 @@ fn normalize_keysym_name(raw: &str) -> String {
     match lower.as_str() {
         "esc" | "escape" => "Escape".to_string(),
         "enter" | "return" => "Return".to_string(),
+        "insert" | "ins" => "Insert".to_string(),
         "space" => "space".to_string(),
         "tab" => "Tab".to_string(),
         _ => trimmed.to_string(),
@@ -437,38 +1059,153 @@ pub(crate) fn parse_net_active_window_id(xprop_output: &str) -> Option<u64> {
     None
 }
 
-fn wait_for_active_window(target_win_id: &str, max_wait: Duration) {
+fn active_window_id() -> Option<u64> {
+    if let Ok(conn) = XcbConnection::connect() {
+        return conn.active_window().map(u64::from);
+    }
+    Command::new("xprop")
+        .args(["-root", "_NET_ACTIVE_WINDOW"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_net_active_window_id(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn is_window_active(target_win_id: &str) -> bool {
     let Some(target_id) = parse_x11_window_hex(target_win_id) else {
-        thread::sleep(Duration::from_millis(80));
+        return false;
+    };
+    active_window_id() == Some(target_id)
+}
+
+fn retry_activate_window(target_win_id: &str, target_id: u64) {
+    if let Ok(conn) = XcbConnection::connect() {
+        if let Ok(win) = u32::try_from(target_id) {
+            conn.activate_window(win);
+            conn.set_input_focus(win);
+        }
         return;
+    }
+    let _ = Command::new("wmctrl").args(["-ia", target_win_id]).status();
+}
+
+fn wait_for_active_window(target_win_id: &str, max_wait: Duration) -> bool {
+    let Some(target_id) = parse_x11_window_hex(target_win_id) else {
+        return false;
     };
 
-    let deadline = Instant::now() + max_wait;
+    let start = Instant::now();
+    let deadline = start + max_wait;
+    let mut retried = false;
+
     loop {
-        if let Ok(out) = Command::new("xprop")
-            .args(["-root", "_NET_ACTIVE_WINDOW"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if parse_net_active_window_id(&text) == Some(target_id) {
-                    break;
-                }
-            } else {
-                break;
-            }
-        } else {
-            break;
+        if active_window_id() == Some(target_id) {
+            // Give Electron a short moment to route keyboard focus after WM activation.
+            thread::sleep(Duration::from_millis(80));
+            return true;
+        }
+
+        if !retried && start.elapsed() >= Duration::from_millis(250) {
+            retried = true;
+            retry_activate_window(target_win_id, target_id);
         }
 
         if Instant::now() >= deadline {
-            break;
+            return false;
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(20));
     }
+}
 
-    // Give Electron a short moment to route keyboard focus after WM activation.
-    thread::sleep(Duration::from_millis(80));
+fn wait_for_keys_released_x11(max_wait: Duration) {
+    unsafe {
+        let x11_raw = libc::dlopen(
+            c"libX11.so.6".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
+        if x11_raw.is_null() {
+            return;
+        }
+        let x11 = DlHandle(x11_raw);
+
+        let Ok(x_open_display): Result<unsafe extern "C" fn(*const c_char) -> *mut c_void, _> =
+            load_dl_symbol(x11.0, b"XOpenDisplay\0")
+        else {
+            return;
+        };
+        let Ok(x_close_display): Result<unsafe extern "C" fn(*mut c_void) -> c_int, _> =
+            load_dl_symbol(x11.0, b"XCloseDisplay\0")
+        else {
+            return;
+        };
+        let Ok(x_string_to_keysym): Result<unsafe extern "C" fn(*const c_char) -> c_ulong, _> =
+            load_dl_symbol(x11.0, b"XStringToKeysym\0")
+        else {
+            return;
+        };
+        let Ok(x_keysym_to_keycode): Result<unsafe extern "C" fn(*mut c_void, c_ulong) -> c_uchar, _> =
+            load_dl_symbol(x11.0, b"XKeysymToKeycode\0")
+        else {
+            return;
+        };
+        let Ok(x_query_keymap): Result<unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int, _> =
+            load_dl_symbol(x11.0, b"XQueryKeymap\0")
+        else {
+            return;
+        };
+
+        let dpy_raw = x_open_display(ptr::null());
+        if dpy_raw.is_null() {
+            return;
+        }
+        let dpy = XDisplayGuard {
+            dpy: dpy_raw,
+            close_fn: x_close_display,
+        };
+
+        let key_names = [
+            "Return",
+            "KP_Enter",
+            "Control_L",
+            "Control_R",
+            "Shift_L",
+            "Shift_R",
+            "Alt_L",
+            "Alt_R",
+            "Super_L",
+            "Super_R",
+        ];
+        let mut codes = Vec::with_capacity(key_names.len());
+        for name in key_names {
+            if let Ok(c_name) = CString::new(name) {
+                let sym = x_string_to_keysym(c_name.as_ptr());
+                if sym != 0 {
+                    let code = x_keysym_to_keycode(dpy.dpy, sym);
+                    if code != 0 {
+                        codes.push(code);
+                    }
+                }
+            }
+        }
+        if codes.is_empty() {
+            return;
+        }
+
+        let deadline = Instant::now() + max_wait;
+        let mut keys = [0u8; 32];
+        loop {
+            x_query_keymap(dpy.dpy, keys.as_mut_ptr().cast::<c_char>());
+            let any_down = codes.iter().any(|&code| {
+                let byte_idx = (code / 8) as usize;
+                let bit_mask = 1u8 << (code % 8);
+                byte_idx < keys.len() && (keys[byte_idx] & bit_mask) != 0
+            });
+            if !any_down || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
 }
 
 struct DlHandle(*mut c_void);
@@ -578,14 +1315,27 @@ fn send_key_shortcut_xtest(shortcut: &KeyShortcut) -> Result<(), String> {
         for &mc in &mod_codes {
             xtest_fake_key_event(dpy.dpy, mc, 1, 0);
         }
+        x_sync(dpy.dpy, 0);
+        if !mod_codes.is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+
         xtest_fake_key_event(dpy.dpy, key_code, 1, 0);
+        x_sync(dpy.dpy, 0);
+        thread::sleep(Duration::from_millis(25));
+
         xtest_fake_key_event(dpy.dpy, key_code, 0, 0);
+        x_sync(dpy.dpy, 0);
+        if !mod_codes.is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+
         for &mc in mod_codes.iter().rev() {
             xtest_fake_key_event(dpy.dpy, mc, 0, 0);
         }
-
         x_flush(dpy.dpy);
         x_sync(dpy.dpy, 0);
+        thread::sleep(Duration::from_millis(15));
         Ok(())
     }
 }
@@ -613,8 +1363,13 @@ pub fn send_key_shortcut(spec: &str) -> Result<(), String> {
     }
 }
 
-/// Inspect `wmctrl -lx` to check whether any Antigravity window is currently open.
+/// Check whether any Antigravity window is currently open via XCB, falling back to `wmctrl -lx`.
 pub fn has_antigravity_window() -> bool {
+    if let Ok(conn) = XcbConnection::connect() {
+        let windows = conn.list_client_windows();
+        return select_antigravity_window_id(&windows, None).is_some();
+    }
+
     let output = match Command::new("wmctrl").arg("-lx").output() {
         Ok(out) if out.status.success() => out,
         _ => return false,
@@ -623,11 +1378,69 @@ pub fn has_antigravity_window() -> bool {
     parse_antigravity_window_id_for(&stdout, None).is_some()
 }
 
+fn try_paste_into_active_chat(
+    focus_spec: Option<&str>,
+    paste_shortcut: &str,
+    wait_timeout: Duration,
+    probe: Option<&ClipboardPasteProbe>,
+) -> Result<PasteProbeStatus, String> {
+    if let Some(sc) = focus_spec {
+        send_key_shortcut(sc)?;
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    send_key_shortcut("ctrl+a")?;
+    thread::sleep(Duration::from_millis(60));
+
+    let reads_before = probe
+        .map(|p| p.read_count.load(Ordering::SeqCst))
+        .unwrap_or(0);
+    send_key_shortcut(paste_shortcut)?;
+
+    if let Some(p) = probe {
+        let deadline = Instant::now() + wait_timeout;
+        loop {
+            let reads_now = p.read_count.load(Ordering::SeqCst);
+            if reads_now > reads_before {
+                return Ok(PasteProbeStatus::Confirmed);
+            }
+            if Instant::now() >= deadline {
+                return Ok(evaluate_paste_probe(
+                    reads_before,
+                    reads_now,
+                    p.expected_owner,
+                    clipboard_selection_owner(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    } else {
+        thread::sleep(Duration::from_millis(220));
+        Ok(PasteProbeStatus::Confirmed)
+    }
+}
+
 /// Focus the Antigravity window and paste+submit the clipboard contents into its chat box.
+#[cfg(test)]
 pub fn focus_antigravity_and_submit_clipboard(
     preferred_workspace: Option<&str>,
     focus_chat_shortcut: Option<&str>,
     submit_shortcut: &str,
+) -> Result<(), String> {
+    focus_antigravity_and_submit_clipboard_with_probe(
+        preferred_workspace,
+        focus_chat_shortcut,
+        submit_shortcut,
+        None,
+    )
+}
+
+/// Focus the Antigravity window, confirm clipboard paste via `probe` when supplied, and submit.
+pub fn focus_antigravity_and_submit_clipboard_with_probe(
+    preferred_workspace: Option<&str>,
+    focus_chat_shortcut: Option<&str>,
+    submit_shortcut: &str,
+    probe: Option<&ClipboardPasteProbe>,
 ) -> Result<(), String> {
     let focus_spec = focus_chat_shortcut
         .map(str::trim)
@@ -639,18 +1452,46 @@ pub fn focus_antigravity_and_submit_clipboard(
     let submit_spec = submit_shortcut.trim();
     parse_shortcut(submit_spec)?;
 
+    wait_for_keys_released_x11(Duration::from_millis(250));
+
     let win_id = focus_antigravity_window_id(preferred_workspace)
         .ok_or_else(|| "Antigravity window not found".to_string())?;
-    wait_for_active_window(&win_id, Duration::from_millis(500));
-    thread::sleep(Duration::from_millis(70));
+    if !wait_for_active_window(&win_id, Duration::from_millis(800)) {
+        return Err("Could not focus Antigravity window — prompt copied to clipboard".to_string());
+    }
+    thread::sleep(Duration::from_millis(80));
 
-    if let Some(sc) = focus_spec {
-        send_key_shortcut(sc)?;
-        thread::sleep(Duration::from_millis(100));
+    let mut status =
+        try_paste_into_active_chat(focus_spec, "ctrl+v", Duration::from_millis(450), probe)?;
+    if status == PasteProbeStatus::NotRead {
+        if !is_window_active(&win_id) {
+            return Err("Antigravity lost focus before paste — prompt copied to clipboard".to_string());
+        }
+        status =
+            try_paste_into_active_chat(focus_spec, "ctrl+v", Duration::from_millis(400), probe)?;
+    }
+    if status == PasteProbeStatus::NotRead {
+        if !is_window_active(&win_id) {
+            return Err("Antigravity lost focus before paste — prompt copied to clipboard".to_string());
+        }
+        status =
+            try_paste_into_active_chat(None, "shift+Insert", Duration::from_millis(350), probe)?;
     }
 
-    send_key_shortcut("ctrl+v")?;
-    thread::sleep(Duration::from_millis(140));
+    match status {
+        PasteProbeStatus::Confirmed => thread::sleep(Duration::from_millis(140)),
+        PasteProbeStatus::ExternalClipboardManager => thread::sleep(Duration::from_millis(200)),
+        PasteProbeStatus::NotRead => {
+            return Err(
+                "Could not paste into Antigravity chat — prompt copied to clipboard".to_string(),
+            );
+        }
+    }
+
+    if !is_window_active(&win_id) {
+        return Err("Antigravity lost focus before submit — prompt copied to clipboard".to_string());
+    }
+
     send_key_shortcut(submit_spec)
 }
 
@@ -660,9 +1501,12 @@ pub fn focus_antigravity_and_send_shortcut(
     shortcut: &str,
 ) -> Result<(), String> {
     parse_shortcut(shortcut)?;
+    wait_for_keys_released_x11(Duration::from_millis(200));
     let win_id = focus_antigravity_window_id(preferred_workspace)
         .ok_or_else(|| "Antigravity window not found".to_string())?;
-    wait_for_active_window(&win_id, Duration::from_millis(450));
+    if !wait_for_active_window(&win_id, Duration::from_millis(600)) {
+        return Err("Could not focus Antigravity window".to_string());
+    }
     send_key_shortcut(shortcut)
 }
 
@@ -827,6 +1671,27 @@ mod tests {
                 key: "F5".to_string(),
             }
         );
+        assert_eq!(
+            parse_shortcut("shift+Insert").unwrap(),
+            KeyShortcut {
+                modifiers: vec!["Shift_L"],
+                key: "Insert".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_shortcut("ctrl+a").unwrap(),
+            KeyShortcut {
+                modifiers: vec!["Control_L"],
+                key: "a".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_shortcut("ctrl+v").unwrap(),
+            KeyShortcut {
+                modifiers: vec!["Control_L"],
+                key: "v".to_string(),
+            }
+        );
         assert!(parse_shortcut("").is_err());
         assert!(parse_shortcut("ctrl").is_err());
         assert!(parse_shortcut("ctrl+m+k").is_err());
@@ -844,6 +1709,95 @@ mod tests {
         // Rejects invalid shortcuts up front before attempting any X11/wmctrl calls.
         assert!(focus_antigravity_and_submit_clipboard(None, Some("ctrl"), "Return").is_err());
         assert!(focus_antigravity_and_submit_clipboard(None, Some("ctrl+l"), "").is_err());
+    }
+
+    #[test]
+    fn selects_antigravity_window_from_xcb_list_and_evaluates_paste_probe() {
+        let windows = vec![
+            XcbWindowInfo {
+                id: 0x06a0_0003,
+                wm_class: "agy-pets.Agy-pets".to_string(),
+                title: "agy-pets — Gemini-tan".to_string(),
+            },
+            XcbWindowInfo {
+                id: 0x05e0_0007,
+                wm_class: "cinnamon-settings nightlight.cinnamon-settings nightlight".to_string(),
+                title: "Night Light".to_string(),
+            },
+            XcbWindowInfo {
+                id: 0x0480_00f2,
+                wm_class: "brave-browser.Brave-browser".to_string(),
+                title: "Antigravity Docs - Brave".to_string(),
+            },
+            XcbWindowInfo {
+                id: 0x0540_0020,
+                wm_class: "antigravity.antigravity".to_string(),
+                title: "other-repo - Antigravity".to_string(),
+            },
+            XcbWindowInfo {
+                id: 0x0540_0004,
+                wm_class: "antigravity.antigravity".to_string(),
+                title: "agy-pets - Antigravity".to_string(),
+            },
+        ];
+
+        // Prefers WM_CLASS match over title-only match, and top-most stacking order when no workspace matches.
+        assert_eq!(
+            select_antigravity_window_id(&windows, None),
+            Some(0x0540_0020)
+        );
+        assert_eq!(
+            select_antigravity_window_id(&windows, Some("agy-pets")),
+            Some(0x0540_0004)
+        );
+        assert_eq!(
+            select_antigravity_window_id(&windows, Some("missing-repo")),
+            Some(0x0540_0020)
+        );
+
+        // Title-only fallback still ignores companion windows.
+        let title_only = vec![
+            XcbWindowInfo {
+                id: 0x06a0_0009,
+                wm_class: "other.Other".to_string(),
+                title: "agy-pets quick prompt".to_string(),
+            },
+            XcbWindowInfo {
+                id: 0x01c0_0004,
+                wm_class: "code.Code".to_string(),
+                title: "Antigravity Workspace".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_antigravity_window_id(&title_only, None),
+            Some(0x01c0_0004)
+        );
+
+        // Paste probe status evaluation.
+        assert_eq!(
+            evaluate_paste_probe(0, 1, Some(100), Some(100)),
+            PasteProbeStatus::Confirmed
+        );
+        assert_eq!(
+            evaluate_paste_probe(1, 2, Some(100), Some(100)),
+            PasteProbeStatus::Confirmed
+        );
+        assert_eq!(
+            evaluate_paste_probe(1, 1, Some(100), Some(200)),
+            PasteProbeStatus::ExternalClipboardManager
+        );
+        assert_eq!(
+            evaluate_paste_probe(1, 1, Some(100), None),
+            PasteProbeStatus::ExternalClipboardManager
+        );
+        assert_eq!(
+            evaluate_paste_probe(0, 0, Some(100), Some(200)),
+            PasteProbeStatus::NotRead
+        );
+        assert_eq!(
+            evaluate_paste_probe(1, 1, Some(100), Some(100)),
+            PasteProbeStatus::NotRead
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_HINT_TEXT: &str = "Enter to send · Esc to close";
 
 /// Runtime context supplied to `PromptDispatcher` backends.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct PromptContext {
     pub workspace_dir: Option<PathBuf>,
     pub workspace_name: Option<String>,
@@ -49,6 +49,7 @@ pub struct PromptContext {
     pub focus_chat_shortcut: Option<String>,
     pub submit_chat_shortcut: Option<String>,
     pub clipboard_prepared: bool,
+    pub clipboard_paste_probe: Option<x11::ClipboardPasteProbe>,
 }
 
 /// Active dispatch transport used by `PromptDispatcher`.
@@ -648,8 +649,11 @@ impl PromptBackend for AgyCliBackend {
 }
 
 type WindowAvailableFn = Box<dyn Fn() -> bool + Send + Sync>;
-type WindowSubmitFn =
-    Box<dyn Fn(Option<&str>, Option<&str>, &str) -> Result<(), String> + Send + Sync>;
+type WindowSubmitFn = Box<
+    dyn Fn(Option<&str>, Option<&str>, &str, Option<&x11::ClipboardPasteProbe>) -> Result<(), String>
+        + Send
+        + Sync,
+>;
 
 /// Dispatches prompts directly into an open Antigravity window's chat input via X11 focus, paste, and submit.
 pub struct AntigravityWindowBackend {
@@ -661,7 +665,7 @@ impl AntigravityWindowBackend {
     pub fn x11_default() -> Self {
         Self {
             available_fn: Box::new(x11::has_antigravity_window),
-            submit_fn: Box::new(x11::focus_antigravity_and_submit_clipboard),
+            submit_fn: Box::new(x11::focus_antigravity_and_submit_clipboard_with_probe),
         }
     }
 
@@ -670,6 +674,28 @@ impl AntigravityWindowBackend {
     where
         A: Fn() -> bool + Send + Sync + 'static,
         S: Fn(Option<&str>, Option<&str>, &str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self {
+            available_fn: Box::new(available_fn),
+            submit_fn: Box::new(move |ws, focus_sc, submit_sc, _probe| {
+                submit_fn(ws, focus_sc, submit_sc)
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_probe_hooks<A, S>(available_fn: A, submit_fn: S) -> Self
+    where
+        A: Fn() -> bool + Send + Sync + 'static,
+        S: Fn(
+                Option<&str>,
+                Option<&str>,
+                &str,
+                Option<&x11::ClipboardPasteProbe>,
+            ) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
     {
         Self {
             available_fn: Box::new(available_fn),
@@ -697,6 +723,7 @@ impl PromptBackend for AntigravityWindowBackend {
             ctx.workspace_name.as_deref(),
             ctx.focus_chat_shortcut.as_deref(),
             submit_sc,
+            ctx.clipboard_paste_probe.as_ref(),
         )?;
 
         Ok(DispatchOutcome {
@@ -1133,6 +1160,36 @@ mod tests {
                 "Return".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn antigravity_window_backend_forwards_clipboard_paste_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let seen = Arc::new(Mutex::new(None::<(usize, Option<u32>)>));
+        let backend = AntigravityWindowBackend::with_probe_hooks(|| true, {
+            let seen = Arc::clone(&seen);
+            move |_ws, _focus_sc, _submit_sc, probe| {
+                let captured = probe.map(|p| (p.read_count.load(Ordering::SeqCst), p.expected_owner));
+                *seen.lock().unwrap() = captured;
+                Ok(())
+            }
+        });
+        let dispatcher = PromptDispatcher::with_backends(vec![Box::new(backend)]);
+
+        let read_count = Arc::new(AtomicUsize::new(3));
+        let ctx = PromptContext {
+            clipboard_prepared: true,
+            clipboard_paste_probe: Some(x11::ClipboardPasteProbe {
+                read_count: Arc::clone(&read_count),
+                expected_owner: Some(0x06a0_0003),
+            }),
+            ..PromptContext::default()
+        };
+
+        let out = dispatcher.dispatch("hello probe", &ctx).unwrap();
+        assert_eq!(out.backend, DispatchBackend::AntigravityWindow);
+        assert_eq!(*seen.lock().unwrap(), Some((3, Some(0x06a0_0003))));
     }
 
     #[test]
